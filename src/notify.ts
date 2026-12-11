@@ -2,7 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { defaultBot, loadBots } from './bots.js';
 import { logger } from './logger.js';
 import { isImageFile, resultText, type TaskIO } from './orchestrator.js';
-import type { PermissionRequest } from './opencode/provider.js';
+import type { PermissionRequest } from './opencode/client.js';
 import type { PermissionBroker } from './permission.js';
 import { openStateDb, type StateDb, type TaskRow } from './tasks/db.js';
 import { loadLatestAccount } from './wechat/accounts.js';

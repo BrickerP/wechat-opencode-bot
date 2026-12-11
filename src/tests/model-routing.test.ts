@@ -2,8 +2,8 @@
 // circuit breaker.
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { breaker, configuredFallback, decideFallback, providerOf, resetModelRouting } from '../model-routing.js';
-import type { ProviderModel } from '../opencode/provider.js';
+import { breaker, checkFallbackAtStartup, configuredFallback, decideFallback, providerOf, resetModelRouting, roleModels } from '../model-routing.js';
+import type { ProviderModel } from '../opencode/client.js';
 
 const MINUTE = 60 * 1000;
 
@@ -54,6 +54,45 @@ test('a fallback the server could not be asked about is not used, and the reason
   const check = decideFallback('oneapi/DeepSeek-V4.1-Flash', new Error('GET /api/model -> HTTP 503: Location plugins did not finish activating'));
   assert.equal(check.state, 'missing');
   assert.match(check.state === 'missing' ? check.reason : '', /^无法读取 OpenCode 的模型列表（GET \/api\/model -> HTTP 503/);
+  const empty = decideFallback('oneapi/DeepSeek-V4.1-Flash', []);
+  assert.deepEqual(empty, {
+    state: 'missing',
+    configured: 'oneapi/DeepSeek-V4.1-Flash',
+    reason: 'OpenCode 模型列表为空（服务可能仍在初始化）',
+  });
+});
+
+test('checkFallbackAtStartup retries both listing errors and empty model lists until models load', async () => {
+  const results = [
+    decideFallback('oneapi-claude/Claude Sonnet 5.5', new Error('HTTP 503')),
+    decideFallback('oneapi-claude/Claude Sonnet 5.5', []),
+    decideFallback('oneapi-claude/Claude Sonnet 5.5', LISTED),
+  ];
+  let calls = 0;
+  const out = await checkFallbackAtStartup(2000, 10, async () => results[calls++] ?? results.at(-1)!);
+  assert.equal(calls, 3);
+  assert.deepEqual(out, { state: 'ok', model: 'oneapi-claude/Claude Sonnet 5.5' });
+
+  // A non-empty list that genuinely lacks the model stops immediately without waiting.
+  let missingCalls = 0;
+  const missing = await checkFallbackAtStartup(2000, 10, async () => {
+    missingCalls++;
+    return decideFallback('oneapi-chat-gpt/gone', LISTED);
+  });
+  assert.equal(missingCalls, 1);
+  assert.equal(missing.state, 'missing');
+});
+
+test('roleModels pins explore to DEFAULT_MODEL (or OPENCODE_EXPLORE_MODEL) and general to OPENCODE_GENERAL_MODEL on ordinary attempts', () => {
+  delete process.env.OPENCODE_GENERAL_MODEL;
+  delete process.env.OPENCODE_EXPLORE_MODEL;
+  assert.deepEqual(roleModels(), { general: null, explore: 'oneapi/DeepSeek-V4.1-Flash' });
+  process.env.OPENCODE_GENERAL_MODEL = 'oneapi-gemini/Gemini 4 Neon';
+  process.env.OPENCODE_EXPLORE_MODEL = 'oneapi/DeepSeek-V4.1-Flash#low';
+  assert.deepEqual(roleModels(), { general: 'oneapi-gemini/Gemini 4 Neon', explore: 'oneapi/DeepSeek-V4.1-Flash#low' });
+  assert.deepEqual(roleModels('oneapi-gemini/Gemini 4 Neon'), { general: null, explore: null }, 'explicit override clears both');
+  delete process.env.OPENCODE_GENERAL_MODEL;
+  delete process.env.OPENCODE_EXPLORE_MODEL;
 });
 
 test('three failures in a row open the breaker, until the cooldown is over', () => {

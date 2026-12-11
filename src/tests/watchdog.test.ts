@@ -93,6 +93,7 @@ interface FakeSession {
 /** A prompt the server got: the session, the session's model at that moment, the text and how it was to be delivered. */
 interface Prompt {
   writer?: unknown;
+  reader?: unknown;
   session: string;
   model: unknown;
   text: string;
@@ -278,7 +279,15 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     }
     if (action === 'prompt') {
       const { text, delivery, resume } = JSON.parse(body);
-      prompts.push({ session: session.id, model: session.model, writer: session.metadata?.wechatGeneralModel, text, delivery, resume });
+      prompts.push({
+        session: session.id,
+        model: session.model,
+        writer: session.metadata?.wechatGeneralModel,
+        reader: session.metadata?.wechatExploreModel,
+        text,
+        delivery,
+        resume,
+      });
       const user = message('user');
       // A steer waits in the inbox until a turn takes it in; resume: false never starts one.
       if (delivery === 'steer') {
@@ -511,15 +520,15 @@ test('a session that is gone before the retry is replaced by a new one, with the
   assert.equal(task.session_id, roots[1].id);
 });
 
-test('the writer override is cleared before a fallback turn and restored on a default-model follow-up', async (t) => {
+test('role overrides are cleared before a fallback turn and restored on a default-model follow-up', async (t) => {
   const writer = 'example/strong';
   process.env.OPENCODE_GENERAL_MODEL = writer;
   t.after(() => { delete process.env.OPENCODE_GENERAL_MODEL; });
   const first = await run(['provider-error', 'answer']);
-  assert.deepEqual(first.prompts.map(p => p.writer), [writer, null]);
+  assert.deepEqual(first.prompts.map((p) => [p.writer, p.reader]), [[writer, 'oneapi/DeepSeek-V4.1-Flash'], [null, null]]);
   const sid = first.task.session_id!;
   const next = await run(['answer'], { continues: sid });
-  assert.deepEqual(next.prompts.map(p => [p.session, p.writer]), [[sid, writer]]);
+  assert.deepEqual(next.prompts.map((p) => [p.session, p.writer, p.reader]), [[sid, writer, 'oneapi/DeepSeek-V4.1-Flash']]);
 });
 
 test('a subagent that stops making progress times out the turn', async () => {

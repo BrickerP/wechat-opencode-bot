@@ -1,4 +1,4 @@
-import { findModelRef, formatModelRef, listModels, type ProviderModel } from './opencode/provider.js';
+import { findModelRef, formatModelRef, listModels, type ProviderModel, type RoleModels } from './opencode/client.js';
 
 /** Why a turn failed. Only upstream kinds (the gateway or its model) are worth a model on another gateway. */
 export type ErrorKind = 'auth' | 'quota' | 'timeout' | 'transport' | 'server' | 'bad_request' | 'unknown';
@@ -10,12 +10,22 @@ export type ErrorKind = 'auth' | 'quota' | 'timeout' | 'transport' | 'server' | 
 export const DEFAULT_MODEL = process.env.OPENCODE_DEFAULT_MODEL || 'oneapi/DeepSeek-V4.1-Flash';
 
 /** A stateless classification doesn't need the orchestrator's reasoning budget. Keep custom models/variants intact. */
-export const ROUTER_MODEL = process.env.OPENCODE_ROUTER_MODEL?.trim() ||
+export const ROUTER_MODEL =
+  process.env.OPENCODE_ROUTER_MODEL?.trim() ||
   (DEFAULT_MODEL === 'oneapi/DeepSeek-V4.1-Flash' ? `${DEFAULT_MODEL}#low` : DEFAULT_MODEL);
 
-/** An explicit task model (including a fallback) applies to the entire attempt. */
-export function generalModel(attemptOverride?: string): string | null {
-  return attemptOverride ? null : process.env.OPENCODE_GENERAL_MODEL?.trim() || null;
+/**
+ * Role-based subagent models for one attempt, written to session metadata for plugin/wechat-bridge.js.
+ * On ordinary attempts, OPENCODE_GENERAL_MODEL selects the writer model for wechat-general and
+ * OPENCODE_EXPLORE_MODEL (defaulting to DEFAULT_MODEL) pins wechat-explore to the read-only model.
+ * An explicit chat/bot model or fallback attempt clears both so the whole session tree follows it.
+ */
+export function roleModels(attemptOverride?: string): RoleModels {
+  if (attemptOverride) return { general: null, explore: null };
+  return {
+    general: process.env.OPENCODE_GENERAL_MODEL?.trim() || null,
+    explore: process.env.OPENCODE_EXPLORE_MODEL?.trim() || DEFAULT_MODEL,
+  };
 }
 
 const MAX_COOLDOWN_MS = 60 * 60 * 1000;
@@ -44,6 +54,7 @@ export type FallbackCheck =
 export function decideFallback(configured: string | undefined, models: ProviderModel[] | Error): FallbackCheck {
   if (!configured) return { state: 'unset' };
   if (models instanceof Error) return { state: 'missing', configured, reason: `无法读取 OpenCode 的模型列表（${models.message.slice(0, 80)}）` };
+  if (!models.length) return { state: 'missing', configured, reason: 'OpenCode 模型列表为空（服务可能仍在初始化）' };
   const ref = findModelRef(models, configured);
   return ref ? { state: 'ok', model: formatModelRef(ref) } : { state: 'missing', configured, reason: '不在 OpenCode 的模型列表里' };
 }
@@ -60,15 +71,20 @@ export async function checkFallback(signal?: AbortSignal): Promise<FallbackCheck
 }
 
 /**
- * checkFallback at startup, while the server may still answer 503 for a few seconds as its plugins activate:
- * a failed listing is tried again until about waitMs have passed. Never throws.
+ * checkFallback at startup, while the server may still answer 503 or an empty model list for a few seconds as
+ * its plugins and providers activate: transient startup states are retried until about waitMs have passed. Never throws.
  */
-export async function checkFallbackAtStartup(waitMs = 30_000, pauseMs = 2_000): Promise<FallbackCheck> {
+export async function checkFallbackAtStartup(
+  waitMs = 30_000,
+  pauseMs = 2_000,
+  probe: () => Promise<FallbackCheck> = () => checkFallback(),
+): Promise<FallbackCheck> {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    const check = await checkFallback();
-    const listingFailed = check.state === 'missing' && check.reason.startsWith('无法读取');
-    if (!listingFailed || Date.now() + pauseMs > deadline) return check;
+    const check = await probe();
+    const warming =
+      check.state === 'missing' && (check.reason.startsWith('无法读取') || check.reason.startsWith('OpenCode 模型列表为空'));
+    if (!warming || Date.now() + pauseMs > deadline) return check;
     await new Promise((resolve) => setTimeout(resolve, pauseMs));
   }
 }

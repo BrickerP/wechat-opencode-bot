@@ -1,18 +1,23 @@
 // The tools the WeChat orchestrators end a turn and talk to the user with. OpenCode loads this file as a server
 // plugin from ~/.config/opencode/plugins/, where scripts/install-agents.sh links it into the deployed release. The
 // tools only acknowledge: wechat-opencode-bot reads their calls from the session's messages
-// (src/opencode/provider.ts). They are hidden from every other agent, subagents included.
+// (src/opencode/turn-runner.ts). They are hidden from every other agent, subagents included.
 
 /** The agents that get the tools: config/agents/wechat-orchestrator.md and wechat-orchestrator-read.md. */
 const AGENTS = new Set(["wechat-orchestrator", "wechat-orchestrator-read"])
 const REPORT = "wechat_report"
 const REPLY = "wechat_reply"
+const ROLE_KEY = {
+  "wechat-general": "wechatGeneralModel",
+  "wechat-explore": "wechatExploreModel",
+}
 
 const report = {
   name: REPORT,
   description:
-    "Give the final answer in WeChat, once, after every delegated result has arrived. If a helper is still running, " +
-    "end the turn without this call; its result will resume you. Write nothing after the final report.",
+    "Give the final answer in WeChat, once, after every delegated result has arrived. Never call this for an " +
+    "acknowledgement or 'working on it' update while a helper is still running (use wechat_reply or simply end " +
+    "the turn without calling this tool; OpenCode will resume you with the helper's result). Write nothing after it.",
   input: {
     type: "object",
     properties: {
@@ -65,13 +70,15 @@ const reply = {
 export default {
   id: "wechat-bridge",
   async setup(ctx) {
-    // Set a default on new implementation delegations only. An explicit model in the brief (e.g. a project's
-    // restricted provider), a resumed child, other agents, and ordinary OpenCode sessions retain their selection.
+    // Route new subagent delegations from the WeChat orchestrators using the single source of truth set on session
+    // metadata (wechatGeneralModel / wechatExploreModel). Explicit models (e.g. a restricted repo's internal model),
+    // resumed children, other agents, and ordinary OpenCode sessions keep their own selection.
     await ctx.tool.hook("execute.before", async (event) => {
-      if (event.tool !== "subagent" || event.agent !== "wechat-orchestrator" || event.input?.agent !== "wechat-general" ||
-          event.input.sessionID || event.input.model) return
+      if (event.tool !== "subagent" || !AGENTS.has(event.agent) || event.input?.sessionID || event.input?.model) return
+      const key = ROLE_KEY[event.input?.agent]
+      if (!key) return
       const session = await ctx.session.get({ sessionID: event.sessionID })
-      const model = session.metadata?.wechatGeneralModel
+      const model = session.metadata?.[key]
       if (typeof model === "string" && model) event.input = { ...event.input, model }
     })
     await ctx.tool.transform((editor) => {

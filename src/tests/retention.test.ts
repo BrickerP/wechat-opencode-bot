@@ -34,7 +34,7 @@ await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
 process.env.OPENCODE_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
 const { pruneSessions } = await import('../retention.js');
-const { deleteSession } = await import('../opencode/provider.js');
+const { deleteSession } = await import('../opencode/client.js');
 const { openStateDb } = await import('../tasks/db.js');
 
 const DAY = 24 * 60 * 60 * 1000;

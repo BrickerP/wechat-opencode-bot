@@ -1,6 +1,6 @@
 # OpenCode agents
 
-The prompts the bot's tasks run with. Both orchestrators send the final answer with `wechat_report` and may send short notes with `wechat_reply`. The two tools come from the OpenCode plugin [`plugin/wechat-bridge.js`](../../plugin/wechat-bridge.js), which hides them from every other agent, and `src/opencode/provider.ts` reads their calls from the session. Each release ships the prompts, the plugin and the code that reads the calls together.
+The prompts the bot's tasks run with. Both orchestrators send the final answer with `wechat_report` and may send short notes with `wechat_reply`. The two tools come from the OpenCode plugin [`plugin/wechat-bridge.js`](../../plugin/wechat-bridge.js), which hides them from every other agent, and `src/opencode/turn-runner.ts` reads their calls from the session. Each release ships the prompts, the plugin and the code that reads the calls together.
 
 | File | Mode | Job |
 |------|------|-----|
@@ -9,7 +9,7 @@ The prompts the bot's tasks run with. Both orchestrators send the final answer w
 | `wechat-explore.md` | subagent | Read-only investigation: the answer, each fact with its source, and what it could not check |
 | `wechat-general.md` | subagent | Implementation with full access: what changed, the commands it ran and their results |
 
-On ordinary attempts, `OPENCODE_GENERAL_MODEL` selects a model for new `wechat-general` implementation calls. `wechat-explore` inherits the root model. Leave the writer setting empty for inheritance everywhere. A chat or bot model override and fallback attempts disable the writer override; a project-specific explicit child model still takes precedence. Both orchestrators pin the default primary model; a chat's `/model` or a bot's `model` in `bots.json` overrides it. Keep the pinned model equal to `OPENCODE_DEFAULT_MODEL` (default `oneapi/DeepSeek-V4.1-Flash`) in both: routing assumes this gateway when neither is set, and the two disagreeing would charge failures to the wrong gateway.
+On ordinary attempts, `plugin/wechat-bridge.js` is the single source of truth for new subagent models via session metadata: `OPENCODE_GENERAL_MODEL` selects the writer model for `wechat-general`, and `OPENCODE_EXPLORE_MODEL` (defaulting to `OPENCODE_DEFAULT_MODEL`) pins the read-only model for `wechat-explore`. Leave `OPENCODE_GENERAL_MODEL` empty for inheritance on `wechat-general`. A chat `/model`, a bot `model`, or a fallback attempt clears both role overrides so the whole session tree follows it; an explicit child model (such as a restricted repository's internal model) still takes precedence. Both orchestrators pin the default primary model; keep it equal to `OPENCODE_DEFAULT_MODEL` (default `oneapi/DeepSeek-V4.1-Flash`) in both so routing charges failures to the right gateway.
 
 `wechat-ducc.md` is not part of the setup: no agent may delegate to Ducc.
 

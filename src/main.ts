@@ -1,4 +1,4 @@
-// Must stay first: provider.ts reads OPENCODE_SERVER_PASSWORD when it loads.
+// Must stay first: opencode/client.ts reads OPENCODE_SERVER_PASSWORD when it loads.
 import './env.js';
 import { createInterface } from 'node:readline';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -15,7 +15,7 @@ import { logger } from './logger.js';
 import { checkFallbackAtStartup } from './model-routing.js';
 import { createNotifier, runNotify } from './notify.js';
 import { formatQueueAck, IMAGE_ONLY_INPUT, runTask, saveAttachment } from './orchestrator.js';
-import { initOpenCode, interruptSession, startEventStream } from './opencode/provider.js';
+import { initOpenCode, interruptSession, startEventStream } from './opencode/client.js';
 import { createPermissionBroker } from './permission.js';
 import { routeMessage } from './projects.js';
 import { PRUNE_INTERVAL_MS, pruneSessions } from './retention.js';

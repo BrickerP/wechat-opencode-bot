@@ -5,7 +5,7 @@ import { defaultBot, loadBots } from './bots.js';
 import { stopOneTask, type CommandContext } from './commands/handlers.js';
 import { logger } from './logger.js';
 import { ROUTER_MODEL } from './model-routing.js';
-import { generateText } from './opencode/provider.js';
+import { generateText } from './opencode/client.js';
 import { clip, formatTime, joinRunningTask, taskStatusLabel } from './orchestrator.js';
 import type { StateDb, TaskProject, TaskRow } from './tasks/db.js';
 

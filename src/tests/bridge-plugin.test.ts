@@ -11,7 +11,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'owb-bridge-plugin-'));
 process.env.HOME = tmp;
 process.env.OWB_DATA_DIR = join(tmp, 'data');
 
-const { BRIDGE_PLUGIN, REPLY_TOOL, REPORT_STATUSES, REPORT_TOOL } = await import('../opencode/provider.js');
+const { BRIDGE_PLUGIN, REPLY_TOOL, REPORT_STATUSES, REPORT_TOOL } = await import('../opencode/client.js');
 const { ORCHESTRATOR_AGENT, ORCHESTRATOR_READ_AGENT } = await import('../orchestrator.js');
 // Plain JavaScript that OpenCode loads as it is: from dist/tests, two levels up is the repository.
 const plugin = (await import(new URL('../../plugin/wechat-bridge.js', import.meta.url).href)).default;
@@ -19,7 +19,7 @@ const plugin = (await import(new URL('../../plugin/wechat-bridge.js', import.met
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 /** What setup registers through a fake plugin context: the tools added and the session hooks. */
-async function load(generalModel?: string) {
+async function load(metadata: { wechatGeneralModel?: string | null; wechatExploreModel?: string | null } = {}) {
   const tools: any[] = [];
   const hooks = new Map<string, (event: any) => void | Promise<void>>();
   const registration = { dispose: async () => {} };
@@ -32,7 +32,7 @@ async function load(generalModel?: string) {
       },
     },
     session: {
-      get: async () => ({ metadata: { wechatGeneralModel: generalModel } }),
+      get: async () => ({ metadata }),
       hook: async (name: string, callback: (event: any) => void | Promise<void>) => {
         hooks.set(name, callback);
         return registration;
@@ -61,15 +61,39 @@ test('the plugin adds wechat_report and wechat_reply, with the fields the bridge
   assert.match((await report.execute({}, {})).content, /End your turn now/);
 });
 
-test('only a new implementation delegation with a role model gets an override', async () => {
-  const root = { agent: ORCHESTRATOR_AGENT, tool: 'subagent', sessionID: 'ses_test' };
-  for (const model of [undefined, 'provider/writer']) {
-    const { hooks } = await load(model);
-    for (const input of [{ agent: 'wechat-general' }, { agent: 'wechat-general', model: 'internal/only' },
-      { agent: 'wechat-general', sessionID: 'ses_child' }, { agent: 'wechat-explore' }]) {
-      const event = { ...root, input: { ...input } };
-      await hooks.get('execute.before')!(event);
-      assert.equal(event.input.model, input.model ?? (input.agent === 'wechat-general' && !input.sessionID ? model : undefined));
+test('only new orchestrator delegations with matching role metadata get an override', async () => {
+  const configs = [
+    {},
+    { wechatGeneralModel: 'provider/writer', wechatExploreModel: 'provider/reader' },
+    { wechatGeneralModel: null, wechatExploreModel: null },
+  ];
+  for (const metadata of configs) {
+    const { hooks } = await load(metadata);
+    for (const parentAgent of [ORCHESTRATOR_AGENT, ORCHESTRATOR_READ_AGENT, 'build']) {
+      for (const input of [
+        { agent: 'wechat-general' },
+        { agent: 'wechat-general', model: 'internal/only' },
+        { agent: 'wechat-general', sessionID: 'ses_child' },
+        { agent: 'wechat-explore' },
+        { agent: 'wechat-explore', model: 'internal/only' },
+        { agent: 'wechat-explore', sessionID: 'ses_child' },
+        { agent: 'other-subagent' },
+      ]) {
+        const event = { agent: parentAgent, tool: 'subagent', sessionID: 'ses_test', input: { ...input } };
+        await hooks.get('execute.before')!(event);
+        const isOrchestrator = parentAgent === ORCHESTRATOR_AGENT || parentAgent === ORCHESTRATOR_READ_AGENT;
+        const roleModel =
+          input.agent === 'wechat-general'
+            ? metadata.wechatGeneralModel ?? undefined
+            : input.agent === 'wechat-explore'
+              ? metadata.wechatExploreModel ?? undefined
+              : undefined;
+        assert.equal(
+          event.input.model,
+          input.model ?? (isOrchestrator && !input.sessionID ? roleModel : undefined),
+          `${parentAgent} -> ${JSON.stringify(input)} with ${JSON.stringify(metadata)}`,
+        );
+      }
     }
   }
 });

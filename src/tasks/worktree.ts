@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { createWorktree } from '../opencode/provider.js';
+import { createWorktree } from '../opencode/client.js';
 import { logger } from '../logger.js';
 import type { StateDb, TaskRow } from './db.js';
 

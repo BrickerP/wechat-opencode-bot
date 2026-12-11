@@ -31,7 +31,7 @@ import {
   listSessions,
   openCodeInfo,
   resolveModelRef,
-} from '../opencode/provider.js';
+} from '../opencode/client.js';
 import type { EventStreamState } from '../opencode/events.js';
 import type { PermissionBroker } from '../permission.js';
 import {

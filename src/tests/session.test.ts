@@ -94,7 +94,7 @@ process.env.OPENCODE_URL = `http://127.0.0.1:${(server.address() as AddressInfo)
 // provider.ts reads OPENCODE_URL at load, so the bot modules load after the fake server is up.
 const { routeCommand } = await import('../commands/router.js');
 const { readSession } = await import('../commands/handlers.js');
-const { lastAssistantText, listSessions } = await import('../opencode/provider.js');
+const { lastAssistantText, listSessions } = await import('../opencode/client.js');
 /** The CLI next to these tests, in dist/. */
 const MAIN = fileURLToPath(new URL('../main.js', import.meta.url));
 

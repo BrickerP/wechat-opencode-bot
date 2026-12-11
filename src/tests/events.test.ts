@@ -187,15 +187,15 @@ test('wake events notify listeners immediately without resetting the stall clock
   const off = onWakeEvent((sid, type) => wakes.push([sid, type]));
   try {
     recordEvent({ type: 'session.execution.succeeded', data: { sessionID: 'ses_w1' } }, 1000);
-    recordEvent({ type: 'permission.requested', data: { sessionID: 'ses_w2' } }, 2000);
+    recordEvent({ type: 'permission.asked', data: { sessionID: 'ses_w2' } }, 2000);
     recordEvent({ type: 'session.tool.success', data: { sessionID: 'ses_w3' } }, 3000);
     assert.deepEqual(wakes, [
       ['ses_w1', 'session.execution.succeeded'],
-      ['ses_w2', 'permission.requested'],
+      ['ses_w2', 'permission.asked'],
       ['ses_w3', 'session.tool.success'],
     ]);
     assert.equal(lastActivityAt(['ses_w1']), undefined, 'execution.succeeded is not a streaming activity');
-    assert.equal(lastActivityAt(['ses_w2']), undefined, 'permission.requested is not a streaming activity');
+    assert.equal(lastActivityAt(['ses_w2']), undefined, 'permission.asked is not a streaming activity');
     assert.equal(lastActivityAt(['ses_w3']), 3000, 'tool.success is both activity and wake');
   } finally {
     off();

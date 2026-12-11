@@ -62,24 +62,26 @@ test('a fallback the server could not be asked about is not used, and the reason
   });
 });
 
-test('checkFallbackAtStartup retries both listing errors and empty model lists until models load', async () => {
+test('checkFallbackAtStartup retries transient startup states (503, empty list, partial providers) until the fallback appears', async () => {
+  const partial: ProviderModel[] = [LISTED[0]];
   const results = [
     decideFallback('oneapi-claude/Claude Sonnet 5.5', new Error('HTTP 503')),
     decideFallback('oneapi-claude/Claude Sonnet 5.5', []),
+    decideFallback('oneapi-claude/Claude Sonnet 5.5', partial),
     decideFallback('oneapi-claude/Claude Sonnet 5.5', LISTED),
   ];
   let calls = 0;
   const out = await checkFallbackAtStartup(2000, 10, async () => results[calls++] ?? results.at(-1)!);
-  assert.equal(calls, 3);
+  assert.equal(calls, 4);
   assert.deepEqual(out, { state: 'ok', model: 'oneapi-claude/Claude Sonnet 5.5' });
 
-  // A non-empty list that genuinely lacks the model stops immediately without waiting.
+  // A genuinely missing model stops once waitMs expires and returns the missing reason.
   let missingCalls = 0;
-  const missing = await checkFallbackAtStartup(2000, 10, async () => {
+  const missing = await checkFallbackAtStartup(40, 15, async () => {
     missingCalls++;
     return decideFallback('oneapi-chat-gpt/gone', LISTED);
   });
-  assert.equal(missingCalls, 1);
+  assert.ok(missingCalls >= 2);
   assert.equal(missing.state, 'missing');
 });
 

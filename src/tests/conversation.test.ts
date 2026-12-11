@@ -118,7 +118,7 @@ process.env.OPENCODE_URL = `http://127.0.0.1:${(server.address() as AddressInfo)
 
 // provider.ts reads its settings at module load, so the bot modules load after the fake server is up.
 const { resultText, runTask } = await import('../orchestrator.js');
-const { openCodeQuery } = await import('../opencode/provider.js');
+const { openCodeQuery } = await import('../opencode/turn-runner.js');
 const { createNotifier } = await import('../notify.js');
 const { resetModelRouting } = await import('../model-routing.js');
 const { openStateDb } = await import('../tasks/db.js');

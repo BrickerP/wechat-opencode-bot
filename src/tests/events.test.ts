@@ -102,10 +102,11 @@ const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 process.env.OPENCODE_URL = base;
 
 // provider.ts reads its settings at module load, so it loads after the fake server is up.
-const { createEventStream, createFrameParser, lastActivityAt, lastOutputAt, recordEvent, resetEventActivity } = await import(
+const { createEventStream, createFrameParser, lastActivityAt, lastOutputAt, onWakeEvent, recordEvent, resetEventActivity } = await import(
   '../opencode/events.js'
 );
-const { openCodeQuery, startEventStream, stopEventStream } = await import('../opencode/provider.js');
+const { startEventStream, stopEventStream } = await import('../opencode/client.js');
+const { openCodeQuery } = await import('../opencode/turn-runner.js');
 
 beforeEach(() => {
   resetEventActivity();
@@ -179,4 +180,44 @@ test("a subagent's streaming keeps the turn alive while the root only waits on i
   const result = await openCodeQuery({ prompt: 'hi', cwd: tmp });
   assert.equal(result.error, undefined);
   assert.equal(result.report?.reply, 'ok');
+});
+
+test('wake events notify listeners immediately without resetting the stall clock for non-activity types', () => {
+  const wakes: Array<[string | undefined, string]> = [];
+  const off = onWakeEvent((sid, type) => wakes.push([sid, type]));
+  try {
+    recordEvent({ type: 'session.execution.succeeded', data: { sessionID: 'ses_w1' } }, 1000);
+    recordEvent({ type: 'permission.requested', data: { sessionID: 'ses_w2' } }, 2000);
+    recordEvent({ type: 'session.tool.success', data: { sessionID: 'ses_w3' } }, 3000);
+    assert.deepEqual(wakes, [
+      ['ses_w1', 'session.execution.succeeded'],
+      ['ses_w2', 'permission.requested'],
+      ['ses_w3', 'session.tool.success'],
+    ]);
+    assert.equal(lastActivityAt(['ses_w1']), undefined, 'execution.succeeded is not a streaming activity');
+    assert.equal(lastActivityAt(['ses_w2']), undefined, 'permission.requested is not a streaming activity');
+    assert.equal(lastActivityAt(['ses_w3']), 3000, 'tool.success is both activity and wake');
+  } finally {
+    off();
+  }
+});
+
+test('SSE wake event ends a turn immediately instead of waiting for the 5s connected fallback poll', async () => {
+  startEventStream();
+  // Wait for stream connection to open before sending the turn.
+  const connDeadline = Date.now() + 3000;
+  while (streams.size === 0 && Date.now() < connDeadline) await new Promise((r) => setTimeout(r, 20));
+  play = (s) => {
+    // Finish 350ms after prompt (well after initial poll, well before the 5000ms connected poll interval).
+    setTimeout(() => {
+      answer(s);
+      emit({ type: 'session.execution.succeeded', data: { sessionID: s.id } });
+    }, 350);
+  };
+  const started = Date.now();
+  const result = await openCodeQuery({ prompt: 'fast wake', cwd: tmp });
+  const elapsed = Date.now() - started;
+  assert.equal(result.error, undefined);
+  assert.equal(result.report?.reply, 'ok');
+  assert.ok(elapsed < 2500, `expected immediate SSE wake (<2500ms), took ${elapsed}ms`);
 });

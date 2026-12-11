@@ -14,7 +14,7 @@ The OpenCode server knows its built-in providers, such as `anthropic` and `opena
 | 2 | The bot's `model` in `bots.json` | A `"model"` field on the bot's entry in the data directory's `bots.json` |
 | 3 | The orchestrator's `model:` | The front matter of `config/agents/wechat-orchestrator.md` and `wechat-orchestrator-read.md` |
 
-On ordinary attempts, `OPENCODE_GENERAL_MODEL` selects a model for new `wechat-general` implementation calls. `wechat-explore` inherits the root model. Leave the writer setting empty for inheritance everywhere. A chat or bot model override and fallback attempts disable the writer override; a project-specific explicit child model still takes precedence. The stateless router can be selected independently with `OPENCODE_ROUTER_MODEL`.
+On ordinary attempts, `plugin/wechat-bridge.js` routes new subagent calls from session metadata as a single source of truth: `OPENCODE_GENERAL_MODEL` selects the model for `wechat-general` and `OPENCODE_EXPLORE_MODEL` (defaulting to `OPENCODE_DEFAULT_MODEL`) pins `wechat-explore`. Leave `OPENCODE_GENERAL_MODEL` empty for inheritance on `wechat-general`. A chat `/model`, a bot `model`, or a fallback attempt clears both role overrides so the whole session tree follows it; a project-specific explicit child model still takes precedence. The stateless router can be selected independently with `OPENCODE_ROUTER_MODEL`.
 
 With 1 and 2 unset, the bot creates the session without a model and assumes `OPENCODE_DEFAULT_MODEL` for routing, that is for the breakers and the fallback. Keep it equal to the orchestrators' `model:`, or failures are charged to the wrong provider.
 
@@ -24,7 +24,7 @@ An upstream failure, such as a 429, a 5xx or a timeout, gets one retry on `OPENC
 
 OpenCode holds the keys, not the bot. Give them to the server the bot talks to, in one of two ways:
 
-- As environment variables of `opencode serve`, named in the provider's `env` list, such as `ANTHROPIC_API_KEY`. `run-server.sh`, which launchd runs, loads `~/.wechat-opencode-bot/env` first, and a server that the daemon starts inherits what the daemon loaded from that file. A server you start by hand sees only your shell's variables.
+- As environment variables of `opencode serve`, named in the provider's `env` list, such as `ANTHROPIC_API_KEY`. `run-server.sh`, which launchd runs, loads `~/.config/opencode/.env.oneapi` (if present) and `~/.wechat-opencode-bot/env` first, and a server that the daemon starts inherits what the daemon loaded from `env`. A server you start by hand sees only your shell's variables.
 - In OpenCode's credential store: run `opencode auth login --server http://127.0.0.1:4096` and pick the provider. If the server has a password, have `OPENCODE_SERVER_PASSWORD` in your environment.
 
 In `opencode.json`, refer to a key as `{env:VAR}` or `{file:path}` instead of writing it out.

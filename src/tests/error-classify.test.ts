@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ErrorKind } from '../model-routing.js';
-import { classifyIdleError } from '../opencode/provider.js';
+import { classifyIdleError } from '../opencode/usage.js';
 
 function check(error: unknown, kind: ErrorKind, upstream: boolean): void {
   const result = classifyIdleError(error);

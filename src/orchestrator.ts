@@ -7,8 +7,10 @@ import { defaultBot, isReadOnlyBot, loadBots, resolveBot, type Bot } from './bot
 import { loadConfig } from './config.js';
 import { DATA_DIR } from './constants.js';
 import { logger } from './logger.js';
-import { breaker, checkFallback, DEFAULT_MODEL, generalModel, providerOf, type FallbackCheck } from './model-routing.js';
-import { openCodeQuery, type FollowUps, type PermissionDecision, type PermissionRequest, type QueryResult, type Usage } from './opencode/provider.js';
+import { breaker, checkFallback, DEFAULT_MODEL, providerOf, roleModels, type FallbackCheck } from './model-routing.js';
+import type { PermissionDecision, PermissionRequest } from './opencode/client.js';
+import { openCodeQuery, type FollowUps, type QueryResult } from './opencode/turn-runner.js';
+import type { Usage } from './opencode/usage.js';
 import { isRealPathInside } from './projects.js';
 import { maxTasks, type StateDb, type TaskRow, type TaskStatus, type TaskUsage } from './tasks/db.js';
 import { prepareWorkspace } from './tasks/worktree.js';
@@ -460,17 +462,19 @@ function commentaryNotes(task: TaskRow, io: TaskIO, running: () => boolean) {
 }
 
 /** The follow-ups waiting for the open tasks of this process, by task id; see joinRunningTask. */
-const openTasks = new Map<string, string[]>();
+const openTasks = new Map<string, { waiting: string[]; listeners: Set<() => void> }>();
 
 /**
  * Hand a follow-up or a /steer correction to a task this process is running. The task steers it into its session at
- * the next poll, or gives it a turn of its own once the current turn has answered, so the task's one answer covers
- * it. False once the task has closed: its answer is final, and the text needs a task of its own.
+ * the next poll (waking immediately when sleeping), or gives it a turn of its own once the current turn has answered,
+ * so the task's one answer covers it. False once the task has closed: its answer is final, and the text needs a task
+ * of its own.
  */
 export function joinRunningTask(taskId: string, text: string): boolean {
-  const waiting = openTasks.get(taskId);
-  if (!waiting) return false;
-  waiting.push(composeSteer(text));
+  const entry = openTasks.get(taskId);
+  if (!entry) return false;
+  entry.waiting.push(composeSteer(text));
+  for (const wake of entry.listeners) wake();
   return true;
 }
 
@@ -491,14 +495,18 @@ export function joinRunningTask(taskId: string, text: string): boolean {
  */
 export async function runTask(db: StateDb, task: TaskRow, io: TaskIO, signal: AbortSignal): Promise<void> {
   // Open for follow-ups from the start: nothing is awaited before this, so none falls between the claim and here.
-  const waiting: string[] = [];
-  openTasks.set(task.id, waiting);
+  const entry = { waiting: [] as string[], listeners: new Set<() => void>() };
+  openTasks.set(task.id, entry);
   const followUps: FollowUps = {
-    take: () => waiting.splice(0),
+    take: () => entry.waiting.splice(0),
     close: () => {
-      if (waiting.length) return false;
+      if (entry.waiting.length) return false;
       openTasks.delete(task.id);
       return true;
+    },
+    onPush: (wake) => {
+      entry.listeners.add(wake);
+      return () => entry.listeners.delete(wake);
     },
   };
   try {
@@ -553,7 +561,7 @@ async function runOpenTask(db: StateDb, task: TaskRow, io: TaskIO, signal: Abort
         agent: isReadOnlyBot(task.bot_id) ? ORCHESTRATOR_READ_AGENT : ORCHESTRATOR_AGENT,
         // A continued session switches to this attempt's model; the agent's own counts as DEFAULT_MODEL there.
         model: session ? next ?? DEFAULT_MODEL : next,
-        generalModel: generalModel(next),
+        roleModels: roleModels(next),
         sessionId: session,
         title: `微信 #${task.seq}${retry ? ' 重试' : ''}: ${clip(task.input, 20)}`,
         // A retry's session has the attachments already.

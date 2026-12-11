@@ -39,8 +39,27 @@ export const ACTIVITY_EVENTS = [
   'session.shell.ended',
 ] as const;
 
+/**
+ * Events that signal a session state change worth an immediate poll (turn/step finish, tool completion,
+ * permission request, or child delivery), so turn polling can sleep longer while idle and wake right away.
+ * Subscribed alongside ACTIVITY_EVENTS; non-activity events wake waiters without resetting the stall clock.
+ */
+export const WAKE_EVENTS = [
+  'session.execution.succeeded',
+  'session.execution.failed',
+  'session.execution.interrupted',
+  'session.step.ended',
+  'session.tool.success',
+  'session.tool.failed',
+  'session.inbox.delivered',
+  'permission.requested',
+] as const;
+
+const STREAM_EVENTS = [...new Set([...ACTIVITY_EVENTS, ...WAKE_EVENTS])] as const;
+
 const OUTPUT = new Set<string>(OUTPUT_EVENTS);
 const ACTIVITY = new Set<string>(ACTIVITY_EVENTS);
+const WAKE = new Set<string>(WAKE_EVENTS);
 
 /** A session quiet for this long is forgotten, so the maps cannot grow forever. */
 const FORGET_MS = 60 * 60 * 1000;
@@ -52,14 +71,29 @@ const lastActivity = new Map<string, number>();
 const lastOutput = new Map<string, number>();
 let lastPrune = 0;
 
-/** Records one event; anything without a progress type or a session id is ignored. */
+/** Waiters woken when a matching session (or a global wake event without sessionID) fires a WAKE event. */
+const wakeListeners = new Set<(sessionId: string | undefined, type: string) => void>();
+
+/** Subscribe to WAKE_EVENTS for immediate turn inspection. Returns an unsubscribe function. */
+export function onWakeEvent(listener: (sessionId: string | undefined, type: string) => void): () => void {
+  wakeListeners.add(listener);
+  return () => wakeListeners.delete(listener);
+}
+
+/** Records one event; non-activity wake events notify waiters without resetting stall timers. */
 export function recordEvent(event: unknown, at: number = Date.now()): void {
   const type = (event as { type?: unknown } | null)?.type;
   const sessionId = (event as { data?: { sessionID?: unknown } } | null)?.data?.sessionID;
-  if (typeof type !== 'string' || typeof sessionId !== 'string' || !ACTIVITY.has(type)) return;
-  lastActivity.set(sessionId, at);
-  if (OUTPUT.has(type)) lastOutput.set(sessionId, at);
-  if (at - lastPrune > FORGET_MS / 4) prune(at);
+  if (typeof type !== 'string') return;
+  const sid = typeof sessionId === 'string' ? sessionId : undefined;
+  if (sid && ACTIVITY.has(type)) {
+    lastActivity.set(sid, at);
+    if (OUTPUT.has(type)) lastOutput.set(sid, at);
+    if (at - lastPrune > FORGET_MS / 4) prune(at);
+  }
+  if (WAKE.has(type)) {
+    for (const listener of wakeListeners) listener(sid, type);
+  }
 }
 
 function prune(now: number): void {
@@ -148,14 +182,14 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
 /**
  * Follows the event stream at url and records each event (recordEvent), reconnecting after a drop with a backoff
  * from 1 s doubling to 30 s. Only a change of state is logged, so a server that keeps dropping cannot flood the log.
- * The server sends only the activity events. Never throws.
+ * The server sends only the subscribed activity and wake events. Never throws.
  */
 export function createEventStream(url: string, headers: Record<string, string>): EventStream {
   const controller = new AbortController();
   let current: EventStreamState = { connected: false, since: Date.now() };
   /** Whether this outage was logged, so a stream that keeps failing to connect is logged once. */
   let warned = false;
-  const query = ACTIVITY_EVENTS.map((type) => `types=${encodeURIComponent(type)}`).join('&');
+  const query = STREAM_EVENTS.map((type) => `types=${encodeURIComponent(type)}`).join('&');
   const setState = (connected: boolean, error?: unknown): void => {
     if (connected) {
       if (!current.connected) {

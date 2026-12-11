@@ -1,5 +1,5 @@
 import { logger } from './logger.js';
-import { deleteSession, listChildSessions, removeWorktree } from './opencode/provider.js';
+import { deleteSession, listChildSessions, removeWorktree } from './opencode/client.js';
 import type { StateDb } from './tasks/db.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;

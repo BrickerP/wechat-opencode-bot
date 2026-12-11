@@ -1,5 +1,5 @@
 import { resultText, runTask, type TaskIO } from './orchestrator.js';
-import { pingOpenCode, startEventStream, stopEventStream } from './opencode/provider.js';
+import { pingOpenCode, startEventStream, stopEventStream } from './opencode/client.js';
 import { routeMessage } from './projects.js';
 import { followUpOf, routeToTask, type NewTask } from './task-router.js';
 import { openStateDb } from './tasks/db.js';

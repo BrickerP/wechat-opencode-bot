@@ -52,7 +52,7 @@ export const WAKE_EVENTS = [
   'session.tool.success',
   'session.tool.failed',
   'session.inbox.delivered',
-  'permission.requested',
+  'permission.asked',
 ] as const;
 
 const STREAM_EVENTS = [...new Set([...ACTIVITY_EVENTS, ...WAKE_EVENTS])] as const;

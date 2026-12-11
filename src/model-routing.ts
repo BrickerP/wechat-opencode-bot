@@ -71,8 +71,9 @@ export async function checkFallback(signal?: AbortSignal): Promise<FallbackCheck
 }
 
 /**
- * checkFallback at startup, while the server may still answer 503 or an empty model list for a few seconds as
- * its plugins and providers activate: transient startup states are retried until about waitMs have passed. Never throws.
+ * checkFallback at startup, while the server may still be reloading providers/plugins right after a restart or
+ * `opencode reload` (returning 503, an empty list, or a partial provider set before custom providers finish loading).
+ * Retries any non-ok/non-unset result until about waitMs have passed. Never throws.
  */
 export async function checkFallbackAtStartup(
   waitMs = 30_000,
@@ -82,9 +83,7 @@ export async function checkFallbackAtStartup(
   const deadline = Date.now() + waitMs;
   for (;;) {
     const check = await probe();
-    const warming =
-      check.state === 'missing' && (check.reason.startsWith('无法读取') || check.reason.startsWith('OpenCode 模型列表为空'));
-    if (!warming || Date.now() + pauseMs > deadline) return check;
+    if (check.state !== 'missing' || Date.now() + pauseMs > deadline) return check;
     await new Promise((resolve) => setTimeout(resolve, pauseMs));
   }
 }

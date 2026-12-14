@@ -1,6 +1,6 @@
 # Model quality
 
-The November 12 per-bot proposal below is historical. For role-based selection use `OPENCODE_ROUTER_MODEL` and `OPENCODE_GENERAL_MODEL`. The five cases below were run in a synthetic harness, see [Results on 2026-11-12](#results-on-2026-11-12): on the default `oneapi/DeepSeek-V4.1-Flash`, the prompts that v0.2.5 ships passed all five, and `oneapi-chat/Opus 5.5` failed every run with HTTP 502, so the example's choice of Opus is not evaluated. [`config/evaluation/bot-models.example.json`](../config/evaluation/bot-models.example.json) suggests a model per bot; the bot never reads that file. When this was written, the production bots set no `model`. In the example, only chief and eng change model: research's value equals today's default, and ops keeps none.
+The November 12 per-bot proposal below is historical. For current role selection see the [versioned profile](../config/model-routing.env) and [reload procedure](DEPLOY.md#reload-model-routing). The five cases below were run in a synthetic harness, see [Results on 2026-11-12](#results-on-2026-11-12): on the default `oneapi/DeepSeek-V4.1-Flash`, the prompts that v0.2.5 ships passed all five, and `oneapi-chat/Opus 5.5` failed every run with HTTP 502, so the example's choice of Opus is not evaluated. [`config/evaluation/bot-models.example.json`](../config/evaluation/bot-models.example.json) suggests a model per bot; the bot never reads that file. When this was written, the production bots set no `model`. In the example, only chief and eng change model: research's value equals today's default, and ops keeps none.
 
 ## How a task gets its model
 
@@ -8,7 +8,7 @@ A task runs on the first of these that is set:
 
 1. The chat's `/model`, which overrides every bot. `/model` alone shows it; `/model default` clears it, and each bot's own `model` applies again.
 2. The bot's `model` in the data directory's `bots.json`. `/bots` shows each bot's model and the file's path. The file is re-read for every message, so an edit needs no restart.
-3. The orchestrator agent's `model:`, `oneapi/DeepSeek-V4.1-Flash` in both orchestrators, which routing takes to be `OPENCODE_DEFAULT_MODEL`. Leave both as they are.
+3. The orchestrator’s effective model. The current profile binds both orchestrators to `OPENCODE_DEFAULT_MODEL`.
 
 On ordinary attempts, `plugin/wechat-bridge.js` routes new subagent calls from session metadata as a single source of truth: `OPENCODE_GENERAL_MODEL` selects the model for `wechat-general` and `OPENCODE_EXPLORE_MODEL` (defaulting to `OPENCODE_DEFAULT_MODEL`) pins `wechat-explore`. Leave `OPENCODE_GENERAL_MODEL` empty for inheritance on `wechat-general`. A chat `/model`, a bot `model`, or a fallback attempt clears both role overrides so the whole session tree follows it; a project-specific explicit child model still takes precedence. The daemon sets this policy per attempt in session metadata, so a fallback or a new `/model` on a continued session clears the previous role selections.
 

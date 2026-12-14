@@ -82,7 +82,7 @@ flowchart LR
 
 ### 模型路由与容错
 
-- 任务优先使用聊天里 `/model` 设置的模型；没有时使用 `bots.json` 中该 bot 的 `model`；都没有时使用 orchestrator 自己的 `model:`，路由假定它等于 `OPENCODE_DEFAULT_MODEL`。普通任务由 `plugin/wechat-bridge.js` 按角色统一路由子 agent 模型：`OPENCODE_GENERAL_MODEL` 指定 `wechat-general` 实现模型，`OPENCODE_EXPLORE_MODEL`（默认等于 `OPENCODE_DEFAULT_MODEL`）固定 `wechat-explore` 只读模型。聊天或 bot 显式选模型、或切换到备用模型时，两个角色覆盖都会清空，整个会话树统一走本轮模型；项目明确指定的子任务模型仍优先。
+- 任务优先使用聊天里 `/model` 设置的模型；没有时使用 `bots.json` 中该 bot 的 `model`；都没有时使用主控实际生效的模型。为保证续聊使用相同模型，请让它与 `OPENCODE_DEFAULT_MODEL` 保持一致。普通任务由 `plugin/wechat-bridge.js` 按角色统一路由子 agent 模型：`OPENCODE_GENERAL_MODEL` 指定 `wechat-general` 实现模型，`OPENCODE_EXPLORE_MODEL`（默认等于 `OPENCODE_DEFAULT_MODEL`）固定 `wechat-explore` 只读模型。聊天或 bot 显式选模型、或切换到备用模型时，两个角色覆盖都会清空，整个会话树统一走本轮模型；项目明确指定的子任务模型仍优先。
 - `bots.json` 的每个 bot 可以选填 `model`（`provider/model[#variant]`）；`/model` 会覆盖所有 bot，`/model default` 恢复各 bot 自己的 model。
 - 上游失败会在 `OPENCODE_FALLBACK_MODEL` 上重试一次，前提是设置了它、且服务器此刻的模型列表（`GET /api/model`）里有它；模型可能在 bot 运行期间被移除，所以每次使用前、启动时和 `/doctor` 都会核对。设置了但列表里没有的备用模型不会被尝试，任务的错误会说明原因；没有设置时，上游失败不重试。上游失败包括 429 或额度不足、5xx 或过载、超时、连接错误、鉴权以外的 `provider.*` 错误，以及模型首次输出前沉默 120 秒、或两次进展之间沉默 180 秒。进展包括正在流式输出的推理、正文和工具参数，守护进程从 OpenCode 的事件流（`GET /api/event`）读取它们；消息快照要等它们输出完才看得到。事件流断开时只靠轮询判断进展，`/doctor` 会提示。重试接着同一个会话、换成备用模型，用一段简短的 prompt 说明第一次尝试为何停下，并要求先检查它改过什么再继续；会话已不存在时，新开一个会话并给完整 prompt。你只会看到最终结果。
 - 不重试：鉴权、权限、4xx 和未知错误，本地服务的错误，以及单轮 30 分钟的上限。
@@ -90,6 +90,29 @@ flowchart LR
 - 过程说明：orchestrator 的每次 `wechat_reply` 调用在执行后加上 bot 的回复前缀发到聊天。每个任务最多 3 条（含重试），每条截断到 800 字；重试时重复的文字不再发送。它尽力而为：不进待发队列，也从不重试。最终回复只经待发队列发送一次。orchestrator 在这两个工具之外写的文字从不发到聊天。
 - 进度通知属于诊断信息，默认关闭。设置 `OWB_PROGRESS_ENABLED=true` 后，任务运行 20 秒时发 `⏳ 任务 #N 运行中…`，附已运行时长、正在运行的工具和已派出的子 agent 数；之后在派出新子 agent 时或每 5 分钟再发，间隔至少 90 秒，每个任务最多 4 条。即使开启，`OWB_PROGRESS_MAX=0` 也会关掉它们。
 - 每个结果在发送前先存入待发队列（`pending_notices`），按从旧到新的顺序发出。发送失败后依次等待 30 秒、2 分钟、10 分钟、1 小时，等待结束后在你的下一条消息或某个任务结束时重试。
+
+### 换模型与重载
+
+从 [config/model-routing.env](config/model-routing.env) 开始。这个可选配置记录了 2026-12-14 在 OpenCode 2.5.1 验证过的分工。换模型时先在本机 OpenCode 注册 `provider/model#variant`，再改对应的一行。密钥、网关地址和微信账号只留在本机。普通 OpenCode 的 Build 和 Plan 设置保持不变。
+
+| 角色 | 配置变量 | 已验证的选择 | 选型依据 |
+|---|---|---|---|
+| 新消息分派 | `OPENCODE_ROUTER_MODEL` | Sol 6.2 low | 只需判断续聊、停止或新话题，检查 15 秒内能否返回有效 JSON |
+| 主控、只读主控 | `OPENCODE_DEFAULT_MODEL` | Sol 6.2 medium | 侧重工具调度、追问和合并结果 |
+| 只读检索 | `OPENCODE_EXPLORE_MODEL` | DeepSeek V4.1 Flash max | 看代码库问答和长上下文表现 |
+| 工程与运维执行 | `OPENCODE_GENERAL_MODEL` | Sol 6.2 xhigh | 看代码修改和终端任务的完成质量 |
+| 上游失败后重试一次 | `OPENCODE_FALLBACK_MODEL` | DeepSeek V4.1 Flash max | 保证能调用工具，优先选独立上游 |
+
+按 [Artificial Analysis 单任务成本](https://artificialanalysis.ai/models/comparisons/gpt-6-3-astra-vs-gpt-6-2-sol)比较同一评测的相邻档位。Sol medium 和 xhigh 在 AutomationBench-AA 上分别为 70.3% 和 70.6%，综合评测每任务分别为 $0.41 和 $0.65，因此主控用 medium。新模型只需复测受影响的角色。另查[代码库问答](https://artificialanalysis.ai/agents/coding-agents/comparisons/codex-vs-deepseek-harness)，再用实际任务核对延迟、重试和费用。一次微信任务可调用模型多次，基准价格不能直接换算为账单。
+
+```bash
+node scripts/sync-models.mjs          # 预览变更的变量名
+node scripts/sync-models.mjs --apply  # 备份并更新 ~/.wechat-opencode-bot/env
+```
+
+确认任务队列空闲后，按[重载和验证](docs/DEPLOY.md#reload-model-routing)依次重启专用 OpenCode 服务和 Bot，检查分类与两个子任务。同步命令本身不会重启进程。只换模型无需重新构建或编辑 `current/`。保留配置中的 `OPENCODE_CONFIG_CONTENT`，让两个主控都引用同一个默认模型。已有自定义值时按[合并说明](docs/PROVIDERS.md#switch-the-bots-models)处理。
+
+要使用这套分工，先检查 `/model` 和 `/bots`。聊天选过模型时可用 `/model default` 清除覆盖。给单个 bot 写死 `model` 也会跳过角色分工。`config.env` 里的旧 `model` 字段不参与路由。
 
 ### 状态与保留
 
@@ -135,8 +158,8 @@ OpenCode 请求审批时，守护进程按 `config.env` 里的模式处理。每
 
 1. `git clone <repo> wechat-opencode-bot && cd wechat-opencode-bot && npm ci && npm run build`
 2. `npm run setup`：用微信扫码，再输入基础目录（`config.env` 里的 `workingDirectory`）；项目和 `/cwd` 都必须在它里面。
-3. 选择模型。提示词和默认值用的是你多半没有的 `oneapi*` provider：修改 `config/agents/wechat-orchestrator.md` 和 `wechat-orchestrator-read.md` 里的 `model:`，把 `OPENCODE_DEFAULT_MODEL` 设成同一个模型，把 `OPENCODE_FALLBACK_MODEL` 设成另一个 provider 上的模型。[docs/PROVIDERS.md](docs/PROVIDERS.md) 有 Anthropic、OpenAI、Ollama 和自建网关的示例。
-4. 把这些和其他配置写进 `~/.wechat-opencode-bot/env`，然后 `chmod 600`。
+3. [按角色选择模型](#换模型与重载)，将配置中的 `oneapi*` 替换为服务可用的 provider。[接入示例](docs/PROVIDERS.md)涵盖 Anthropic、OpenAI、Ollama 和自建网关。
+4. 本机设置放入 `~/.wechat-opencode-bot/env`，权限设为 `600`。使用上面的同步命令或手动合并配置。
 5. `scripts/install-agents.sh --apply` 把 agent 提示词链接到 `~/.config/opencode/agents/`，把桥接插件链接到 `~/.config/opencode/plugins/`；不带 `--apply` 时只列出改动。没有这个插件，任务都给不出回复；`/doctor` 会检查它。然后用它打印的命令 reload OpenCode，或者重启服务。
 
 `accounts/`、`config.env`（`workingDirectory`、`permissionMode`）和 `logs/` 始终在 `~/.wechat-opencode-bot/`；其余内容，包括 `env`、`bots.json` 和 `projects.json`，都在数据目录。
@@ -212,7 +235,8 @@ OpenCode 请求审批时，守护进程按 `config.env` 里的模式处理。每
 | `OPENCODE_ROUTER_MODEL` | 内置 Flash 用 `#low`，否则沿用 `OPENCODE_DEFAULT_MODEL` | 仅用于判断消息属于哪个任务 |
 | `OPENCODE_GENERAL_MODEL` | 未设 | `wechat-general` 实现任务使用的较强模型，格式为服务端支持的 `provider/model[#variant]` |
 | `OPENCODE_EXPLORE_MODEL` | `OPENCODE_DEFAULT_MODEL` | 普通任务里 `wechat-explore` 只读子任务固定的模型 |
-| `OPENCODE_DEFAULT_MODEL` | `oneapi/DeepSeek-V4.1-Flash` | 未指定时的主任务模型；与 orchestrator 的 `model:` 保持一致 |
+| `OPENCODE_DEFAULT_MODEL` | `oneapi/DeepSeek-V4.1-Flash` | 与两个主控实际生效的模型保持一致 |
+| `OPENCODE_CONFIG_CONTENT` | 空 | 可选配置通过它将专用服务上的两个主控绑定到 `OPENCODE_DEFAULT_MODEL` |
 | `OPENCODE_FALLBACK_MODEL` | 无 | 上游失败后那一次重试使用的模型，即使与主模型在同一个 provider 上。只在服务器列出它时使用；启动时、`/doctor` 和每次使用前都会核对。未设置：不重试 |
 | `OPENCODE_FIRST_RESPONSE_TIMEOUT_MS`、`OPENCODE_STALL_TIMEOUT_MS` | `120000`、`180000` | 首次输出前、两次进展之间允许的沉默时长（事件流上的流式输出算作进展） |
 | `OWB_BREAKER_THRESHOLD`、`OWB_BREAKER_COOLDOWN_MS` | `3`、`600000` | 打开熔断所需的连续上游失败次数，以及首次冷却时长 |

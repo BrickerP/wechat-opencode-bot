@@ -82,7 +82,7 @@ flowchart LR
 
 ### Model routing and resilience
 
-- A task runs on the chat's `/model`, else on its bot's `model` from `bots.json`, else on the orchestrator's own `model:`, which routing takes to be `OPENCODE_DEFAULT_MODEL`. On ordinary attempts, `plugin/wechat-bridge.js` routes new subagent calls from session metadata as a single source of truth: `OPENCODE_GENERAL_MODEL` selects the model for `wechat-general` and `OPENCODE_EXPLORE_MODEL` (defaulting to `OPENCODE_DEFAULT_MODEL`) pins `wechat-explore`. Leave `OPENCODE_GENERAL_MODEL` empty for inheritance on `wechat-general`. A chat `/model`, a bot `model`, or a fallback attempt clears both role overrides so the whole session tree follows it; a project-specific explicit child model still takes precedence.
+- A task runs on the chat's `/model`, else on its bot's `model` from `bots.json`, else on the orchestrator's effective model. Keep that model aligned with `OPENCODE_DEFAULT_MODEL` for follow-ups. On ordinary attempts, `plugin/wechat-bridge.js` routes new subagent calls from session metadata as a single source of truth: `OPENCODE_GENERAL_MODEL` selects the model for `wechat-general` and `OPENCODE_EXPLORE_MODEL` (defaulting to `OPENCODE_DEFAULT_MODEL`) pins `wechat-explore`. Leave `OPENCODE_GENERAL_MODEL` empty for inheritance on `wechat-general`. A chat `/model`, a bot `model`, or a fallback attempt clears both role overrides so the whole session tree follows it; a project-specific explicit child model still takes precedence.
 - `bots.json` accepts an optional `model` per bot (`provider/model[#variant]`); `/model` overrides every bot, and `/model default` returns to each bot's own model.
 - An upstream failure gets one retry on `OPENCODE_FALLBACK_MODEL`, if it is set and the server lists it at that moment (`GET /api/model`); models get removed while the bot runs, so it is checked before each use, at startup and by `/doctor`. A fallback that is set but not listed is not tried, and the task's error says so; without one, upstream failures are not retried. Upstream means 429 or quota, 5xx or overloaded, timeouts, connection errors, `provider.*` errors other than auth, and a model silent for 120 s before its first output or 180 s between signs of progress. Signs of progress include reasoning, text and tool input while they stream, which the daemon reads from OpenCode's event stream (`GET /api/event`); a message snapshot only shows them once they are finished. When the stream is down, polling alone judges progress and `/doctor` says so. The retry continues the same session on the fallback, with a short prompt that names what stopped the first attempt and asks it to check what that attempt changed before going on; when the session is gone, a new one gets the whole prompt. You only see the final outcome.
 - Not retried: auth, permission, 4xx and unknown errors, errors of the local server, and the 30-minute cap on one turn.
@@ -90,6 +90,29 @@ flowchart LR
 - Commentary: each `wechat_reply` call of the orchestrator reaches the chat with the bot's reply prefix once the call has run. At most 3 per task, retries included, each cut at 800 characters; text a retry repeats is not sent again. It is best-effort: it skips the outbox and is never retried. The final answer goes out once, through the outbox. Text the orchestrator writes outside the two tools never reaches the chat.
 - Progress notes are diagnostics and off by default. With `OWB_PROGRESS_ENABLED=true`, a task sends `⏳ 任务 #N 运行中…` with the elapsed time, the running tools and how many subagents it has started after 20 s, then again when a new subagent starts or every 5 minutes, at least 90 s apart and at most 4 per task. `OWB_PROGRESS_MAX=0` turns them off even then.
 - Every result is stored in the outbox (`pending_notices`) before it is sent, and notices go out oldest first. A failed send waits 30 s, 2 min, 10 min, then 1 h, and is retried after that on your next message or when a task finishes.
+
+### Switch models and reload
+
+Start with [config/model-routing.env](config/model-routing.env). This optional profile was verified on 2026-12-14 with OpenCode 2.5.1. Register the new `provider/model#variant` in your local OpenCode installation, then edit the line for the affected role. Keep credentials, gateway URLs and WeChat accounts on your machine. The profile leaves regular OpenCode Build and Plan settings alone.
+
+| Role | Variable | Verified choice | What to check |
+|---|---|---|---|
+| Message classification | `OPENCODE_ROUTER_MODEL` | Sol 6.2 low | Valid JSON for attach, stop and new within 15 seconds |
+| Both orchestrators | `OPENCODE_DEFAULT_MODEL` | Sol 6.2 medium | Tool selection, follow-ups and combining results |
+| Read-only exploration | `OPENCODE_EXPLORE_MODEL` | DeepSeek V4.1 Flash max | Repository questions and long inputs |
+| Engineering and operations | `OPENCODE_GENERAL_MODEL` | Sol 6.2 xhigh | Code changes and terminal tasks |
+| One upstream retry | `OPENCODE_FALLBACK_MODEL` | DeepSeek V4.1 Flash max | Tool support and, where possible, a separate upstream |
+
+Compare nearby effort levels on the same [Artificial Analysis cost-per-task benchmark](https://artificialanalysis.ai/models/comparisons/gpt-6-3-astra-vs-gpt-6-2-sol). Sol medium scored 70.3% on AutomationBench-AA against 70.6% for xhigh, at $0.41 vs $0.65 per Intelligence Index task. That led us to choose medium for orchestration. Retest only the roles a new model would take over. Check [repository Q&A](https://artificialanalysis.ai/agents/coding-agents/comparisons/codex-vs-deepseek-harness) separately and measure latency, retries and spend on real tasks. One WeChat task can make many calls, so benchmark prices cannot predict your bill directly.
+
+```bash
+node scripts/sync-models.mjs          # preview changed variable names
+node scripts/sync-models.mjs --apply  # back up and update ~/.wechat-opencode-bot/env
+```
+
+When the queue is idle, [restart and verify](docs/DEPLOY.md#reload-model-routing) the dedicated OpenCode server and then the bot. Check classification and both subagents. Sync leaves processes running. Model changes need no rebuild or edits in `current/`. Keep the profile's `OPENCODE_CONFIG_CONTENT` so both orchestrators use the same default. For an existing custom value, follow the [merge instructions](docs/PROVIDERS.md#switch-the-bots-models).
+
+Check `/model` and `/bots` before testing. Clear a chat override with `/model default`. Pinning a bot's `model` also bypasses role routing. The old `model` field in `config.env` has no effect.
 
 ### State and retention
 
@@ -135,8 +158,8 @@ When OpenCode asks for approval, the daemon applies the mode in `config.env`, re
 
 1. `git clone <repo> wechat-opencode-bot && cd wechat-opencode-bot && npm ci && npm run build`
 2. `npm run setup`: scan the QR code with WeChat, then enter the base directory (`workingDirectory` in `config.env`); projects and `/cwd` must stay inside it.
-3. Pick your models. The prompts and defaults use `oneapi*` providers you probably lack: change `model:` in `config/agents/wechat-orchestrator.md` and `wechat-orchestrator-read.md`, set `OPENCODE_DEFAULT_MODEL` to the same model and `OPENCODE_FALLBACK_MODEL` to one on another provider. [docs/PROVIDERS.md](docs/PROVIDERS.md) has examples for Anthropic, OpenAI, Ollama and your own gateway.
-4. Put those and your other settings in `~/.wechat-opencode-bot/env`, then `chmod 600` it.
+3. [Choose a model for each role](#switch-models-and-reload). Replace the profile's `oneapi*` IDs with providers your server can reach. [Provider examples](docs/PROVIDERS.md) cover Anthropic, OpenAI, Ollama and custom gateways.
+4. Keep local settings in `~/.wechat-opencode-bot/env` with mode `600`. Use the sync command above or merge the profile by hand.
 5. `scripts/install-agents.sh --apply` links the agent prompts into `~/.config/opencode/agents/` and the bridge plugin into `~/.config/opencode/plugins/`; without `--apply` it only lists the changes. Without the plugin no task can answer; `/doctor` checks it. Then reload OpenCode with the command it prints, or restart the server.
 
 `accounts/`, `config.env` (`workingDirectory`, `permissionMode`) and `logs/` always stay in `~/.wechat-opencode-bot/`; everything else, `env`, `bots.json` and `projects.json` included, lives in the data directory.
@@ -212,7 +235,8 @@ Every `node dist/main.js` command loads `env` from the data directory, and varia
 | `OPENCODE_ROUTER_MODEL` | Flash `#low` for the shipped default, otherwise `OPENCODE_DEFAULT_MODEL` | Stateless message classification only |
 | `OPENCODE_GENERAL_MODEL` | unset | Optional stronger model for `wechat-general` implementation work; use a `provider/model[#variant]` available on your server |
 | `OPENCODE_EXPLORE_MODEL` | `OPENCODE_DEFAULT_MODEL` | Model pinned for read-only `wechat-explore` subagent calls on ordinary attempts |
-| `OPENCODE_DEFAULT_MODEL` | `oneapi/DeepSeek-V4.1-Flash` | The default root model; keep it equal to the orchestrators' `model:` |
+| `OPENCODE_DEFAULT_MODEL` | `oneapi/DeepSeek-V4.1-Flash` | Match the effective model of both orchestrators |
+| `OPENCODE_CONFIG_CONTENT` | unset | The optional profile binds both orchestrators to `OPENCODE_DEFAULT_MODEL` in the dedicated server |
 | `OPENCODE_FALLBACK_MODEL` | none | The model for the one retry after an upstream failure, even on the same provider. Used only while the server lists it; checked at startup, by `/doctor` and before each use. Unset: no retry |
 | `OPENCODE_FIRST_RESPONSE_TIMEOUT_MS`, `OPENCODE_STALL_TIMEOUT_MS` | `120000`, `180000` | Silence allowed before the first output, and between signs of progress (streamed output on the event stream counts) |
 | `OWB_BREAKER_THRESHOLD`, `OWB_BREAKER_COOLDOWN_MS` | `3`, `600000` | Upstream failures in a row that open a breaker, and its first cooldown |

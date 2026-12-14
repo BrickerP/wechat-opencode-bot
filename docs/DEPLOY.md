@@ -210,14 +210,66 @@ It also prints the bot's command line, its working directory and where `current`
 
 ## Model routing
 
-- `/model` sets a chat's primary model; without it the session uses the bot's `model` from `bots.json`, then the orchestrator agent's model. `OPENCODE_DEFAULT_MODEL` is only what routing assumes when neither is set, so keep it equal to the `model:` of both orchestrators in `config/agents/`.
+- `/model` overrides a bot's `model` in `bots.json`, which overrides the effective orchestrator model. New sessions without overrides use that agent model. Continued sessions explicitly use `OPENCODE_DEFAULT_MODEL`. The [role profile](../config/model-routing.env) keeps them aligned.
 - An upstream failure (5xx, 429, timeout, transport, `do request failed`) retries once on `OPENCODE_FALLBACK_MODEL`, if it is set and the server lists it right then; otherwise it is not retried, and a fallback that is set but missing is named in the task's error. The daemon also checks the fallback at startup (its console and log say which) and `/doctor` shows it.
 - Auth errors, HTTP 4xx and permission rejections are not retried, and neither is an unreachable local OpenCode server: another gateway would fail the same way.
 - 3 upstream failures in a row open that gateway's breaker for 10 minutes (`OWB_BREAKER_THRESHOLD`, `OWB_BREAKER_COOLDOWN_MS`). Later tasks start on the fallback and the chat gets one notice, if the server lists a fallback; without one they stay on the primary. A failed probe doubles the cooldown, up to an hour; a success closes the breaker. The state is in memory, so a restart starts with every breaker closed.
 - `/status` lists the open breakers with the minutes left, the outbox backlog and the message token's age; `--status` runs in a process of its own and cannot see the breakers. 3 failed tasks within 30 minutes queue one alert to the chat, and the next alert waits at least 30 minutes (`OWB_FAILURE_ALERT_COUNT`, `OWB_FAILURE_ALERT_WINDOW_MS`, `OWB_FAILURE_ALERT_COOLDOWN_MS`).
 - `Task finished` lines carry `model`, `attempts`, `fallback` and `errorKind`.
 
-Subagents have no `model:` in their agent files, so OpenCode runs them on the parent session's model and a task that fell back stays on one gateway from start to finish.
+On ordinary attempts the bridge uses session metadata to route new `wechat-general` and `wechat-explore` calls independently. An explicit chat or bot model or a fallback clears these two overrides. A child with an explicit model or a resumed session keeps its own selection.
+
+## Reload model routing
+
+Run these steps from an up-to-date repository checkout on a release-based Mac. The [profile](../config/model-routing.env) and sync command live in the checkout. A model-only edit needs no release. Keep the existing `current` symlink and agent files.
+
+1. Register the provider, model and variant in OpenCode. Update the relevant line in the profile. Review `node scripts/sync-models.mjs` and apply with `node scripts/sync-models.mjs --apply`. If the private env already matches and both processes have loaded it, skip the restarts.
+2. Check `/status` or `node current/dist/main.js --status`. Wait for running and queued tasks to finish and the outbox to drain. A restart interrupts running tasks. Use a fresh shell so stale exported settings do not override the file.
+3. Restart the dedicated server first. Both launchd wrappers source the private env on startup. An OpenCode reload alone cannot change the environment of a running process.
+
+```bash
+launchctl kickstart -k "gui/$(id -u)/com.yupeng.opencode-wechat-server"
+```
+
+4. Before restarting the bot, load the server's base model list, check the five references and both effective orchestrators, then exercise the stateless router with a short synthetic request. This uses the installed client's authentication and makes one billable model call. Adjust the directory for a nonstandard OpenCode config home. If the server is still starting, wait for `/api/info` and repeat this block. A cold OpenCode 2.5.1 server can return `ModelNotFound` for the first classification even when project sessions work.
+
+```bash
+node --input-type=module <<'JS'
+import './current/dist/env.js'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import assert from 'node:assert/strict'
+import { api, listModels, findModelRef, formatModelRef, generateText } from './current/dist/opencode/client.js'
+import { DEFAULT_MODEL, ROUTER_MODEL, roleModels, configuredFallback } from './current/dist/model-routing.js'
+const query = new URLSearchParams({ 'location[directory]': join(homedir(), '.config/opencode') })
+await api('/api/model?' + query)
+const models = await listModels()
+for (const ref of [DEFAULT_MODEL, ROUTER_MODEL, ...Object.values(roleModels()), configuredFallback()]) {
+  if (ref) assert.ok(findModelRef(models, ref), 'Unavailable model or variant ' + ref)
+}
+const { data } = await api('/api/agent')
+for (const id of ['wechat-orchestrator', 'wechat-orchestrator-read']) {
+  const model = data.find(agent => agent.id === id)?.model
+  assert.ok(model, id)
+  assert.equal(formatModelRef(model), DEFAULT_MODEL, id)
+}
+const answer = await generateText('Reply only OK', ROUTER_MODEL, AbortSignal.timeout(15000))
+assert.equal(answer.trim(), 'OK')
+console.log('Model references, orchestrators and router passed')
+JS
+```
+
+5. Once the checks pass and the queue is still idle, restart the bot. Wait until it reconnects before checking health. The simulation uses the separate `simulate` account and real model calls. Only the terminal gets the reply.
+
+```bash
+launchctl kickstart -k "gui/$(id -u)/com.yupeng.opencode-wechat-bot"
+scripts/healthcheck.sh
+node current/dist/main.js --simulate '@chief Call wechat-explore to extract 123 from ABC123 and wechat-general to uppercase route. Use no files or commands. Leave the models unspecified. Return only 123 ROUTE.'
+```
+
+Expect `healthy`, then `123 ROUTE` and `status=done`. Check the parent and both child sessions' actual models in OpenCode. A successful reply alone can hide a retry. Use a regular write-capable bot prefix if your registry has no `@chief`. Keep health output and logs private.
+
+To undo a sync, restore the private backup printed by `--apply` and repeat steps 2–5. Preserve any newer unrelated edits. A release rollback does not restore the env file.
 
 ## Routines
 

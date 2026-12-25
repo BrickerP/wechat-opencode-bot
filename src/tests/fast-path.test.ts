@@ -151,7 +151,7 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       const parsed = JSON.parse(raw);
       const entry: DirectReq = { auth: req.headers.authorization, body: parsed };
       directReqs.push(entry);
-      const handler = directQueue.shift() ?? (() => ({
+      const handler: DirectHandler = directQueue.shift() ?? (() => ({
         status: 200,
         body: {
           choices: [{ message: { content: '默认直连回答' } }],

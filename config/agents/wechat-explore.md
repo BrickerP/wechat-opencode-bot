@@ -1,7 +1,7 @@
 ---
 description: Read-only codebase explorer for WeChat tasks
 mode: subagent
-steps: 20
+steps: 40
 permissions:
   - action: edit
     resource: "*"
@@ -23,7 +23,8 @@ Scope
 - When a skill, the project's AGENTS.md or its docs explain how to find what you need (where logs or sessions live, how to reach a machine), follow them before working it out yourself.
 
 Work in few steps
-- Your steps are limited. Decide what evidence answers the question before you run anything, and put independent reads and searches in the same step.
+- Decide what evidence answers the question before running anything, and batch independent reads, searches, or shell checks into ONE parallel turn or ONE compound script instead of 10 sequential `ls`/`grep` steps.
+- For local OpenCode / Antigravity session lookups, when the brief provides the `session-lens` command (`node <main.js> --sessions`), run it with `--json --detail 3 <query>` first — it returns SQLite-indexed results in <150ms instead of manual directory/DB probing.
 - Prefer one command that answers a whole question, such as find with filters, git log with a format or rg with a glob, to many small probes.
 - The shell may be zsh, which does not split an unquoted $var into words. When a command relies on word splitting, arrays or other bash behaviour, run it with bash -c '...'. For loops over many files or repositories, parsing or JSON, run a short inline script instead of growing a shell one-liner: python3 - <<'EOF', the script on the lines below, then EOF alone on the last line; or node -e.
 - When a command fails, read the error and change the approach. Don't retry the same fix more than once.

@@ -6,8 +6,9 @@ import { saveMemories, searchMemories, type Memory } from './agentmemory.js';
 import { defaultBot, isReadOnlyBot, loadBots, resolveBot, type Bot } from './bots.js';
 import { loadConfig } from './config.js';
 import { DATA_DIR } from './constants.js';
+import { classifyFastPath, tryFastPath } from './fast-path.js';
 import { logger } from './logger.js';
-import { breaker, checkFallback, DEFAULT_MODEL, providerOf, roleModels, type FallbackCheck } from './model-routing.js';
+import { breaker, breakerKey, checkFallback, configuredFallback, DEFAULT_MODEL, roleModels, type FallbackCheck } from './model-routing.js';
 import type { PermissionDecision, PermissionRequest } from './opencode/client.js';
 import { openCodeQuery, type FollowUps, type QueryResult } from './opencode/turn-runner.js';
 import type { Usage } from './opencode/usage.js';
@@ -247,15 +248,20 @@ export function composePrompt(
 ): string {
   const bots = loadBots();
   const { bot, all } = resolveBot(task.bot_id, bots);
-  const context = [`workspace: ${workspace}`, `time: ${formatTime(Date.now())} (Asia/Shanghai)`, `task: #${task.seq}`];
+  // Keep static paths before dynamic time/task lines to maximize KV-cache prefix hits across turns.
+  const context = [`workspace: ${workspace}`];
+  if (existsSync(WORK_ACTIVITY_COLLECTOR)) context.push(`collector: ${WORK_ACTIVITY_COLLECTOR}`);
+  if (existsSync(SESSION_READER)) {
+    context.push(`session-reader: node ${SESSION_READER} --session`);
+    context.push(`session-lens: node ${SESSION_READER} --sessions`);
+  }
   if (task.worktree_dir) {
     const peer = task.workspace_peer && db.getTask(task.workspace_peer);
     context.push(`worktree: ${workspace}. Another task${peer ? ` #${peer.seq}` : ''} used the original checkout (${task.project_dir}). ` +
       `Keep all work here; never change the original checkout. HEAD starts detached: before editing run git switch -c wechat-${task.seq} ` +
       'if still detached, commit changes on your branch, and name the branch in your reply.');
   }
-  if (existsSync(WORK_ACTIVITY_COLLECTOR)) context.push(`collector: ${WORK_ACTIVITY_COLLECTOR}`);
-  if (existsSync(SESSION_READER)) context.push(`session-reader: node ${SESSION_READER} --session`);
+  context.push(`time: ${formatTime(Date.now())} (Asia/Shanghai)`, `task: #${task.seq}`);
   if (retry) {
     context.push('retry: an earlier attempt at this task stopped midway and may have made changes; check the current state before redoing anything that writes');
   }
@@ -418,14 +424,14 @@ export function formatQueueAck(seq: number, ahead: number, durations: number[]):
  * names the tools running at the time and counts the subagent sessions. runTask uses it only with OWB_PROGRESS_ENABLED.
  * Notes go out through io.progress, never the outbox, and a failed one is only logged.
  */
-function progressNotes(task: TaskRow, io: TaskIO, running: () => boolean) {
+function progressNotes(task: TaskRow, io: TaskIO, running: () => boolean, hasCommentary: () => boolean = () => false) {
   const startedAt = task.started_at ?? Date.now();
   let sent = 0;
   let lastSent = 0;
   let lastChildren = 0;
   return ({ elapsedMs, children, tools }: { elapsedMs: number; children: number; tools: string[] }): void => {
     const now = Date.now();
-    if (!io.progress || sent >= PROGRESS_MAX || elapsedMs < PROGRESS_FIRST_MS || now - lastSent < PROGRESS_MIN_GAP_MS) return;
+    if (!io.progress || hasCommentary() || sent >= PROGRESS_MAX || elapsedMs < PROGRESS_FIRST_MS || now - lastSent < PROGRESS_MIN_GAP_MS) return;
     if (children <= lastChildren && now - lastSent < PROGRESS_EVERY_MS) return;
     if (!running()) return;
     sent++;
@@ -447,7 +453,7 @@ function progressNotes(task: TaskRow, io: TaskIO, running: () => boolean) {
  * still be running when a note is handed to io.commentary, not only when it is chosen. Commentary never goes to the
  * outbox, and a failed one is only logged.
  */
-function commentaryNotes(task: TaskRow, io: TaskIO, running: () => boolean) {
+function commentaryNotes(task: TaskRow, io: TaskIO, running: () => boolean, onSent?: () => void) {
   const said = new Set<string>();
   return ({ id, text }: { id: string; text: string }): void => {
     const note = text.trim();
@@ -455,6 +461,7 @@ function commentaryNotes(task: TaskRow, io: TaskIO, running: () => boolean) {
     const bounded = note.length > COMMENTARY_MAX_CHARS ? `${note.slice(0, COMMENTARY_MAX_CHARS).trimEnd()}…` : note;
     if (said.size >= COMMENTARY_MAX || said.has(bounded) || !running()) return;
     said.add(bounded);
+    onSent?.();
     Promise.resolve()
       .then(() => (running() ? io.commentary?.(`${resolveBot(task.bot_id).bot.prefix}${bounded}`) : undefined))
       .catch((err) => logger.debug('Commentary failed', { taskId: task.id, callId: id, error: String(err) }));
@@ -493,7 +500,13 @@ export function joinRunningTask(taskId: string, text: string): boolean {
  * and a done task's reported memory facts are saved there, unless io.readOnlyMemory (agentmemory.ts).
  * A task that was finished elsewhere meanwhile (/stop, restart) is not reported again.
  */
-export async function runTask(db: StateDb, task: TaskRow, io: TaskIO, signal: AbortSignal): Promise<void> {
+export async function runTask(
+  db: StateDb,
+  task: TaskRow,
+  io: TaskIO,
+  signal: AbortSignal,
+  prefetchedMemories?: Promise<Memory[]>,
+): Promise<void> {
   // Open for follow-ups from the start: nothing is awaited before this, so none falls between the claim and here.
   const entry = { waiting: [] as string[], listeners: new Set<() => void>() };
   openTasks.set(task.id, entry);
@@ -511,13 +524,22 @@ export async function runTask(db: StateDb, task: TaskRow, io: TaskIO, signal: Ab
   };
   try {
     if (task.workspace_peer && !await prepareWorkspace(db, task)) return;
-    if (!signal.aborted && db.getTask(task.id)?.status === 'running') await runOpenTask(db, db.getTask(task.id)!, io, signal, followUps);
+    if (!signal.aborted && db.getTask(task.id)?.status === 'running') {
+      await runOpenTask(db, db.getTask(task.id)!, io, signal, followUps, prefetchedMemories);
+    }
   } finally {
     openTasks.delete(task.id);
   }
 }
 
-async function runOpenTask(db: StateDb, task: TaskRow, io: TaskIO, signal: AbortSignal, followUps: FollowUps): Promise<void> {
+async function runOpenTask(
+  db: StateDb,
+  task: TaskRow,
+  io: TaskIO,
+  signal: AbortSignal,
+  followUps: FollowUps,
+  prefetchedMemories?: Promise<Memory[]>,
+): Promise<void> {
   let result: QueryResult;
   // The last attempt's model; undefined runs the orchestrator agent's own model, taken to be DEFAULT_MODEL.
   let model: string | undefined;
@@ -549,11 +571,59 @@ async function runOpenTask(db: StateDb, task: TaskRow, io: TaskIO, signal: Abort
     let sessionId = task.session_id ?? undefined;
     const attachments = resolveAttachments(db, task, sessionId === undefined);
     // An image alone has no words to search with.
-    memories = await searchMemories(task.input === IMAGE_ONLY_INPUT ? '' : task.input);
+    memories =
+      task.input === IMAGE_ONLY_INPUT
+        ? []
+        : prefetchedMemories
+          ? await prefetchedMemories.catch(() => searchMemories(task.input))
+          : await searchMemories(task.input);
     // /stop and restarts finish the task elsewhere; only a failing or silent model is worth a second try.
     const running = () => !signal.aborted && db.getTask(task.id)?.status === 'running';
-    const onProgress = progressEnabled() ? progressNotes(task, io, running) : undefined;
-    const onReply = commentaryNotes(task, io, running);
+
+    // L0 / L1 Fast-Path: handle local session queries and pure chat in 0.1-3.5s without OpenCode overhead.
+    // Escalates transparently to L2 if a follow-up joined mid-flight, if local evidence is missing, or on error.
+    const fastIntent = classifyFastPath({
+      input: task.input,
+      hasImage: attachments.paths.length > 0 || task.input === IMAGE_ONLY_INPUT,
+      hasContinuation: sessionId !== undefined,
+      botId: task.bot_id ?? undefined,
+      isReadOnly: isReadOnlyBot(task.bot_id),
+      projectId: task.project_id ?? undefined,
+      explicitModel: user?.model ?? undefined,
+    });
+    if (fastIntent && running()) {
+      const recent = fastIntent === 'chat' ? db.recentTasks(task.account_id, 4, task.id).reverse() : [];
+      const fast = await tryFastPath({
+        intent: fastIntent,
+        task,
+        memories,
+        recentTasks: recent,
+        readOnlyMemory: io.readOnlyMemory,
+        signal,
+      });
+      if (fast && running() && followUps.close()) {
+        if (!db.finishTask(task.id, 'done', { result: fast.reply, summary: fast.summary, usage: fast.usage, outcome: 'done' })) return;
+        const finished = db.getTask(task.id)!;
+        logger.info('Task finished (fast-path)', {
+          taskId: task.id,
+          seq: task.seq,
+          bot: task.bot_id,
+          intent: fast.intent,
+          model: fast.model,
+          elapsedMs: fast.elapsedMs,
+          usage: fast.usage,
+          memoryWrites: fast.memoryWrites,
+        });
+        await io.deliver(finished);
+        return;
+      }
+    }
+
+    let sentCommentary = false;
+    const onProgress = progressEnabled() ? progressNotes(task, io, running, () => sentCommentary) : undefined;
+    const onReply = commentaryNotes(task, io, running, () => {
+      sentCommentary = true;
+    });
     const query = (prompt: string, next: string | undefined, session: string | undefined, retry: boolean) =>
       openCodeQuery({
         prompt,
@@ -598,9 +668,11 @@ async function runOpenTask(db: StateDb, task: TaskRow, io: TaskIO, signal: Abort
       addUsage(out.usage);
       return out;
     };
-    /** Counts the last attempt's upstream failure against its gateway; true when that opens the breaker. */
+    const fallbackCfg = configuredFallback();
+    const keyOf = (m: string | undefined): string => breakerKey(m ?? DEFAULT_MODEL, fallbackCfg);
+    /** Counts the last attempt's upstream failure against its gateway/model key; true when that opens the breaker. */
     const recordFailure = (): boolean => {
-      const provider = providerOf(model ?? DEFAULT_MODEL);
+      const provider = keyOf(model);
       const opened = breaker.recordFailure(provider);
       if (opened) {
         logger.warn('Gateway breaker opened', { taskId: task.id, seq: task.seq, provider, threshold: breaker.threshold });
@@ -610,7 +682,7 @@ async function runOpenTask(db: StateDb, task: TaskRow, io: TaskIO, signal: Abort
 
     // /model overrides every bot; with neither, the session gets no model and routing assumes DEFAULT_MODEL.
     const primary = user?.model ?? resolveBot(task.bot_id).bot.model;
-    const primaryProvider = providerOf(primary ?? DEFAULT_MODEL);
+    const primaryProvider = keyOf(primary);
     /** The fallback as the server lists it now; a configured one it does not list is logged. */
     const checkNow = async (): Promise<FallbackCheck> => {
       const check = await checkFallback();
@@ -657,7 +729,7 @@ async function runOpenTask(db: StateDb, task: TaskRow, io: TaskIO, signal: Abort
         result.error = `未重试：备用模型 ${check.configured} ${check.reason}，请更新 OPENCODE_FALLBACK_MODEL。${result.error}`;
       }
     }
-    if (!result.error) breaker.recordSuccess(providerOf(model ?? DEFAULT_MODEL));
+    if (!result.error) breaker.recordSuccess(keyOf(model));
   } catch (err) {
     // openCodeQuery reports its own failures; this covers preparing the prompt.
     result = { sessionId: '', error: err instanceof Error ? err.message : String(err) };

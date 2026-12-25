@@ -33,6 +33,25 @@ const MAX_COOLDOWN_MS = 60 * 60 * 1000;
 /** The gateway, i.e. the OpenCode provider, of "provider/model[#variant]". */
 export const providerOf = (model: string): string => model.trim().split('/', 1)[0];
 
+/** Canonical "provider/model" without "#variant", used for per-model breaker isolation when fallback shares a provider. */
+export function modelKey(model: string): string {
+  const raw = model.trim();
+  const hash = raw.indexOf('#');
+  return hash === -1 ? raw : raw.slice(0, hash);
+}
+
+/**
+ * Breaker key for a model: provider-scoped across different gateways, or model-scoped ("provider/model")
+ * when primary and fallback live on the same provider so a fallback success does not reset the broken primary.
+ */
+export function breakerKey(model: string, fallback?: string): string {
+  const provider = providerOf(model);
+  if (fallback && providerOf(fallback) === provider && modelKey(fallback) !== modelKey(model)) {
+    return modelKey(model);
+  }
+  return provider;
+}
+
 /**
  * The model the owner chose for the one retry after an upstream failure: OPENCODE_FALLBACK_MODEL, even on the
  * primary's gateway. Read on every call. Undefined when unset or blank: upstream failures are then not retried.

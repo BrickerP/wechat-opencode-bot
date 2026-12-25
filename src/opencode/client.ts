@@ -269,12 +269,14 @@ export async function listModels(signal?: AbortSignal): Promise<ProviderModel[]>
 }
 
 /** One stateless model call, with no session and no tools: the text of the answer. Throws on an empty one. */
-export async function generateText(prompt: string, model: string, signal?: AbortSignal): Promise<string> {
+export async function generateText(prompt: string, model: string, signal?: AbortSignal, directory?: string): Promise<string> {
   const ref = parseModelRef(model);
   if (!ref) throw new Error(`无效的模型: ${model}`);
+  const payload: Record<string, unknown> = { prompt, model: ref };
+  if (directory) payload.location = { directory };
   const out = await api<{ data?: { text?: unknown } }>('/api/experimental/generate/text', {
     method: 'POST',
-    body: JSON.stringify({ prompt, model: ref }),
+    body: JSON.stringify(payload),
     signal,
   });
   const answer = out?.data?.text;

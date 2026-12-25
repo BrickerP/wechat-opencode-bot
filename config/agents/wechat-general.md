@@ -1,7 +1,7 @@
 ---
 description: Full-access implementation subagent for WeChat tasks
 mode: subagent
-steps: 20
+steps: 40
 permissions:
   - action: question
     resource: "*"
@@ -17,6 +17,7 @@ How to work
 - Do what the brief asks, within its scope. Report other problems you notice instead of fixing them.
 - Follow the repository's AGENTS.md and its conventions.
 - Check the current state before you change anything, so a retried task does not apply a change twice.
+- Batch independent reads, edits, and verification checks into parallel calls or a single chained shell command instead of slow one-probe-per-turn loops.
 - The shell may be zsh, which does not split an unquoted $var into words. When a command relies on word splitting, arrays or other bash behaviour, run it with bash -c '...'. For loops over many files, parsing or JSON, run a short inline Python or Node script instead of growing a shell one-liner.
 - When a command fails, read the error and change the approach. Don't retry the same fix more than once; when you are blocked, stop and report why.
 - Keep output small: read the lines you need, not whole files or logs.

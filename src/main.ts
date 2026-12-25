@@ -5,6 +5,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { searchMemories, type Memory } from './agentmemory.js';
 import { formatStatus, formatTasks, parseTaskLimit, readSession, ROUTINE_TICK_MS, tickRoutines, type CommandContext } from './commands/handlers.js';
 import { isCommand, routeCommand } from './commands/router.js';
 import { loadConfig, saveConfig } from './config.js';
@@ -19,6 +20,7 @@ import { initOpenCode, interruptSession, startEventStream } from './opencode/cli
 import { createPermissionBroker } from './permission.js';
 import { routeMessage } from './projects.js';
 import { PRUNE_INTERVAL_MS, pruneSessions } from './retention.js';
+import { extractSessionHints, formatSessionList, querySessions } from './session-lens.js';
 import { runSimulate, SIMULATE_ACCOUNT } from './simulate.js';
 import { placeMessage } from './task-router.js';
 import { openStateDb } from './tasks/db.js';
@@ -163,9 +165,14 @@ async function runDaemon(): Promise<void> {
   const broker = createPermissionBroker(
     (ask) => void notifier.reply(accountId, `⏰ ${ask.label ? `${ask.label}的` : ''}权限请求超时，已自动拒绝。`),
   );
+  const prefetchedMemories = new Map<string, Promise<Memory[]>>();
   const queue = createTaskQueue(
     db,
-    (task, signal) => runTask(db, task, notifier.taskIO(task, broker), signal),
+    (task, signal) => {
+      const pre = prefetchedMemories.get(task.id);
+      prefetchedMemories.delete(task.id);
+      return runTask(db, task, notifier.taskIO(task, broker), signal, pre);
+    },
     (id) => void notifier.flush(id),
   );
   const ctx: CommandContext = { accountId, db, queue, broker };
@@ -256,6 +263,8 @@ async function runDaemon(): Promise<void> {
     // Marked after routing, which reads "@bot", "@project" and "新话题" at the start of the text.
     const body = voiceText ? `[语音] ${routed.input}` : routed.input;
     const input = image ? (body ? `${IMAGE_ONLY_INPUT} ${body}` : IMAGE_ONLY_INPUT) : body;
+    // Overlap agentmemory recall with task routing so new tasks skip a sequential round-trip.
+    const memPrefetch = input && input !== IMAGE_ONLY_INPUT ? searchMemories(input).catch(() => []) : undefined;
     // A message may belong to an open task: merged into it, handed to it, or a task that continues it (task-router.ts).
     const placed = await placeMessage(ctx, { input, image: Boolean(image), routed });
     if ('reply' in placed) {
@@ -268,6 +277,13 @@ async function runDaemon(): Promise<void> {
     if (!created) {
       logger.debug('Duplicate message ignored', { messageId, taskId: task.id, seq: task.seq });
       return;
+    }
+    if (memPrefetch) {
+      if (prefetchedMemories.size >= 32) {
+        const oldest = prefetchedMemories.keys().next().value;
+        if (oldest) prefetchedMemories.delete(oldest);
+      }
+      prefetchedMemories.set(task.id, memPrefetch);
     }
     if (image) saveAttachment(task.id, image);
     const ahead = db.countAhead(accountId, task.id);
@@ -342,6 +358,7 @@ wechat-opencode-bot - 微信接入 OpenCode
   --simulate "<内容>"  在本进程模拟一条微信消息（回复打印到终端）
   --notify "<内容>"    主动给微信发一条消息
   --session <id|标题>  只读：打印这台 OpenCode 上某个会话的最后回复和它的子会话报告
+  --sessions [关键词]  只读：毫秒级检索本机 OpenCode 与 Antigravity 会话（支持 --json / --detail N / --source / --limit）
 
 常驻运行由 launchd 管理（docs/DEPLOY.md）:
   重启  launchctl kickstart -k gui/$(id -u)/com.yupeng.opencode-wechat-bot
@@ -394,6 +411,45 @@ async function runSession(query: string): Promise<number> {
   return found ? 0 : 1;
 }
 
+/** --sessions: millisecond read-only session probe across local OpenCode and Antigravity databases. */
+function runSessions(argv: string[]): void {
+  let asJson = false;
+  let source: 'all' | 'opencode' | 'antigravity' | undefined;
+  let limit = 8;
+  let detail = 0;
+  let modelHint: string | undefined;
+  const queryParts: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--json') asJson = true;
+    else if (arg === '--source' && argv[i + 1]) {
+      const val = argv[++i];
+      if (val === 'opencode' || val === 'antigravity' || val === 'all') source = val;
+    } else if (arg === '--limit' && argv[i + 1]) {
+      const n = Number.parseInt(argv[++i], 10);
+      if (n > 0) limit = Math.min(n, 30);
+    } else if (arg === '--detail' && argv[i + 1]) {
+      const n = Number.parseInt(argv[++i], 10);
+      if (n >= 0) detail = Math.min(n, 10);
+    } else if (arg === '--model' && argv[i + 1]) {
+      modelHint = argv[++i];
+    } else {
+      queryParts.push(arg);
+    }
+  }
+  const query = queryParts.join(' ').trim();
+  const hints = query ? extractSessionHints(query) : { source: 'all' as const, keywords: [] as string[], modelHint: undefined };
+  const result = querySessions({
+    source: source ?? hints.source,
+    keywords: hints.keywords.length ? hints.keywords : query ? [query] : undefined,
+    modelHint: modelHint ?? hints.modelHint,
+    limit,
+    includeDetail: detail,
+  });
+  if (asJson) console.log(JSON.stringify(result, null, 2));
+  else console.log(formatSessionList(result, query || undefined));
+}
+
 if (command === '--setup' || command === 'setup') {
   runSetup().catch((err) => {
     logger.error('Setup failed', { error: err instanceof Error ? err.message : String(err) });
@@ -416,6 +472,8 @@ if (command === '--setup' || command === 'setup') {
   runWithExitCode(runNotify);
 } else if (command === '--session') {
   runWithExitCode(runSession);
+} else if (command === '--sessions') {
+  runSessions(process.argv.slice(3));
 } else if (!command || command === '--help' || command === '-h') {
   showHelp();
 } else {

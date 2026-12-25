@@ -45,6 +45,7 @@ import {
   stripProjectPrefix,
 } from '../projects.js';
 import { formatSchedule, nextRunText, parseSchedule, type Schedule } from '../routines.js';
+import { extractSessionHints, formatSessionList, querySessions } from '../session-lens.js';
 import { STATE_DB_PATH, type RoutineRow, type StateDb, type TaskProject, type TaskRow } from '../tasks/db.js';
 import type { TaskQueue } from '../tasks/queue.js';
 
@@ -102,6 +103,7 @@ const HELP_TEXT = `可用命令：
   /status           查看当前状态（含 24 小时统计与 token 用量、熔断、待补发通知和消息令牌更新时间）
   /tasks [数量]     查看最近的任务（默认 5 个，含各任务的 token 用量，用量高的标 ⚠️）
   /session <id|标题>  直接读出这台 OpenCode 上某个会话的最后一条助手回复，不新建任务
+  /sessions [关键词]  极速检索本机 OpenCode 与 Antigravity 最近会话（毫秒级，不经 LLM）
   /steer [#编号] <内容>  给运行中的任务发修正，它在下一个步骤采纳，不新建任务
   /cancel <编号>    取消一个排队中的任务
   /stop             停止所有正在运行的任务
@@ -621,6 +623,21 @@ export const handlers: Record<string, Handler> = {
     if (!args) return SESSION_USAGE;
     // Bounded, as /doctor is; the title search pages the session list.
     return (await readSession(args, { signal: AbortSignal.timeout(OPENCODE_TIMEOUT_MS) })).text;
+  },
+
+  /** Millisecond local session listing/search across OpenCode and Antigravity, without touching any LLM. */
+  sessions(args) {
+    const query = args.trim();
+    if (!query) return formatSessionList(querySessions({ limit: 8, includeDetail: 0 }));
+    const hints = extractSessionHints(query);
+    const result = querySessions({
+      source: hints.source,
+      keywords: hints.keywords.length ? hints.keywords : [query],
+      modelHint: hints.modelHint,
+      limit: 8,
+      includeDetail: 0,
+    });
+    return formatSessionList(result, query);
   },
 
   /**

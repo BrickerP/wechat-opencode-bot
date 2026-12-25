@@ -3,6 +3,8 @@
 // session and no tools, while the chat has open tasks.
 import { defaultBot, loadBots } from './bots.js';
 import { stopOneTask, type CommandContext } from './commands/handlers.js';
+import { loadConfig } from './config.js';
+import { directChat, directLlmEnabled, directRouterModel } from './direct-llm.js';
 import { logger } from './logger.js';
 import { ROUTER_MODEL } from './model-routing.js';
 import { generateText } from './opencode/client.js';
@@ -19,6 +21,11 @@ const OPEN_ROWS = 30;
 /** A finished task stays open this long, while its session exists. */
 const OPEN_MS = 24 * 60 * 60 * 1000;
 const ROUTER_TIMEOUT_MS = 15_000;
+const STALE_NEW_MS = 30 * 60 * 1000;
+const NEEDS_INPUT_FAST_MS = 30 * 60 * 1000;
+const SHORT_FOLLOWUP_RE = /^(?:继续|好|好的|可以|行|是的|是|对|不是|要|不要|ok|yes|no|在\s*m\d+上?|m\d+|第[一二三四五1-5]个|你帮我处理)$/i;
+const SHORT_NON_ATTACH_RE = /^(?:你好|您好|hi|hello|hey|在吗|在么|谢谢|感谢|早|早安|晚安|别做了|算了|取消|停掉|不用了|停止)$/i;
+const FOLLOWUP_PREFIX_RE = /^(?:继续|还有|再|那|它|这个|那个|更新一下|补充|顺便|另外|不对|不是)/;
 const INPUT_CHARS = 150;
 const SUMMARY_CHARS = 100;
 const QUESTION_CHARS = 80;
@@ -116,7 +123,35 @@ export function parseRoute(text: string, open: TaskRow[]): Route {
 }
 
 /**
- * Where a message that no prefix settled goes. Without open tasks it is new work, and nothing is called; otherwise
+ * Deterministic 0ms short-circuit when no task is currently running/queued:
+ * - A short direct reply after a recent needs_input (<=6h) or explicit continuation word (<=30m) attaches immediately.
+ * - A long standalone message (>30m since the last finished task, without follow-up lead-in words) is new work.
+ * Returns undefined when ambiguous so the fast LLM router decides.
+ */
+export function shortCircuitRoute(message: string, open: TaskRow[], now: number = Date.now()): Route | undefined {
+  if (!open.length) return { action: 'new' };
+  const hasActive = open.some((t) => t.status === 'running' || t.status === 'queued');
+  if (hasActive) return undefined;
+  const newest = open[0];
+  const ageMs = Math.max(0, now - (newest.finished_at ?? newest.started_at ?? newest.created_at));
+  const trimmed = message.trim();
+  if (trimmed.length <= 12 && !SHORT_NON_ATTACH_RE.test(trimmed)) {
+    if (newest.outcome === 'needs_input' && ageMs <= NEEDS_INPUT_FAST_MS) {
+      return { action: 'attach', task: newest };
+    }
+    if (ageMs <= STALE_NEW_MS && SHORT_FOLLOWUP_RE.test(trimmed)) {
+      return { action: 'attach', task: newest };
+    }
+  }
+  if (ageMs > STALE_NEW_MS && trimmed.length >= 20 && !FOLLOWUP_PREFIX_RE.test(trimmed)) {
+    return { action: 'new' };
+  }
+  return undefined;
+}
+
+/**
+ * Where a message that no prefix settled goes. Without open tasks (or when deterministic short-circuit settles it)
+ * nothing is called; otherwise a direct effort=none call (when OWB_DIRECT_LLM_URL is configured) or OpenCode
  * ROUTER_MODEL decides in one call. A failed call, a timeout or an answer that names no open task is new work too.
  * message is the input its task would get: "[图片]" for an image, "[语音] …" for a voice message. Every decision is
  * logged with its latency, never with the message.
@@ -125,15 +160,53 @@ export async function routeToTask(db: StateDb, accountId: string, message: strin
   const open = openTasks(db, accountId);
   if (!open.length) return { action: 'new' };
   const startedAt = Date.now();
+  const fast = shortCircuitRoute(message, open, startedAt);
+  if (fast) {
+    logger.info('Message routed', {
+      action: fast.action,
+      task: fast.action === 'new' ? undefined : fast.task.seq,
+      open: open.length,
+      latencyMs: 0,
+      fast: true,
+    });
+    return fast;
+  }
   let route: Route;
+  let via = 'opencode';
   try {
-    const answer = await generateText(composeRouterPrompt(message, open, startedAt), ROUTER_MODEL, AbortSignal.timeout(timeoutMs));
+    const prompt = composeRouterPrompt(message, open, startedAt);
+    const signal = AbortSignal.timeout(timeoutMs);
+    let answer: string;
+    if (directLlmEnabled() && directRouterModel()) {
+      try {
+        const res = await directChat({
+          user: prompt,
+          model: directRouterModel(),
+          effort: 'none',
+          maxTokens: 96,
+          signal,
+        });
+        answer = res.text;
+        via = 'direct';
+      } catch (directErr) {
+        logger.debug('Direct router failed; falling back to OpenCode generateText', { error: clip(String(directErr), REASON_CHARS) });
+        answer = await generateText(prompt, ROUTER_MODEL, signal, loadConfig().workingDirectory);
+      }
+    } else {
+      answer = await generateText(prompt, ROUTER_MODEL, signal, loadConfig().workingDirectory);
+    }
     route = parseRoute(answer, open);
   } catch (err) {
     const timedOut = err instanceof Error && err.name === 'TimeoutError';
     route = { action: 'new', reason: timedOut ? `no answer in ${timeoutMs} ms` : clip(String(err), REASON_CHARS) };
   }
-  const fields = { action: route.action, task: route.action === 'new' ? undefined : route.task.seq, open: open.length, latencyMs: Date.now() - startedAt };
+  const fields: Record<string, unknown> = {
+    action: route.action,
+    task: route.action === 'new' ? undefined : route.task.seq,
+    open: open.length,
+    latencyMs: Date.now() - startedAt,
+  };
+  if (via === 'direct') fields.via = via;
   if (route.action === 'new' && route.reason) logger.warn('Message router undecided; new task', { ...fields, reason: route.reason });
   else logger.info('Message routed', fields);
   return route;

@@ -11,6 +11,7 @@ import {
   listPendingPermissions,
   replyPermission,
   REPLY_TOOL,
+  REPORT_TOOL,
   sendTurn,
   SessionGone,
   sessionTotals,
@@ -274,7 +275,44 @@ function waitForNextPoll(
  * Background handoffs may give the parent several idle/resume rounds. Only a report after the final result counts;
  * undefined after that round, and only then, lets openCodeQuery ask for a missing report.
  */
-async function waitForTurn(sessionId: string, admission: Admission, options: QueryOptions, held: string[]): Promise<Report | undefined> {
+/**
+ * Whether the root session has already delivered a completed wechat_report after every real work tool call
+ * and with no tools still executing: OpenCode would otherwise run one extra trailing LLM round just to turn
+ * the tool acknowledgment into an empty idle step.
+ */
+function readyReportBeforeIdle(messages: any[]): Report | undefined {
+  let latest: Report | undefined;
+  let lastReportIdx = -1;
+  let lastWorkIdx = -1;
+  let partIdx = 0;
+  for (const m of messages) {
+    if (m?.type !== 'assistant' || !Array.isArray(m.content)) continue;
+    for (const part of m.content) {
+      partIdx++;
+      if (part?.type !== 'tool') continue;
+      const status = part.state?.status;
+      if (status === 'running' || status === 'pending') return undefined;
+      if (part.name === REPORT_TOOL && status === 'completed') {
+        const rep = lastReport([{ content: [part] }]);
+        if (rep) {
+          latest = rep;
+          lastReportIdx = partIdx;
+        }
+      } else if (part.name !== REPLY_TOOL) {
+        lastWorkIdx = partIdx;
+      }
+    }
+  }
+  return latest && lastReportIdx > lastWorkIdx ? latest : undefined;
+}
+
+interface WaitResult {
+  report?: Report;
+  /** True when wechat_report completed before OpenCode reached idle; caller interrupts the trailing empty turn. */
+  earlyExit?: boolean;
+}
+
+async function waitForTurn(sessionId: string, admission: Admission, options: QueryOptions, held: string[]): Promise<WaitResult> {
   const startedAt = Date.now();
   const deadline = startedAt + TURN_TIMEOUT_MS;
   const handledPermissions = new Set<string>();
@@ -346,6 +384,12 @@ async function waitForTurn(sessionId: string, admission: Admission, options: Que
     if (pending.length) progressAt = Date.now();
 
     if (options.signal?.aborted) throw new TurnInterrupted();
+    const waitingChildren =
+      [...receipts.values()].includes(undefined) ||
+      children.some((child) => {
+        const receipt = receipts.get(child.id);
+        return receipt !== undefined && ((child.busy ?? 0) > (child.idle ?? 0) || (child.idle ?? 0) > receipt);
+      });
     const idle = turn.at(-1);
     if (idle?.type === 'idle') {
       if (idle.outcome === 'failed') {
@@ -355,15 +399,14 @@ async function waitForTurn(sessionId: string, admission: Admission, options: Que
       if (idle.outcome === 'interrupted') {
         throw new TurnInterrupted('OpenCode 执行被中断');
       }
-      // A child's idle and delivery of its result are separate events. A late receipt for a previous period of a
-      // reused child also cannot settle a newer busy/idle period. No sleep or grace interval can establish this.
-      const waiting =
-        [...receipts.values()].includes(undefined) ||
-        children.some((child) => {
-          const receipt = receipts.get(child.id);
-          return receipt !== undefined && ((child.busy ?? 0) > (child.idle ?? 0) || (child.idle ?? 0) > receipt);
-        });
-      if (!waiting) return lastReport(turn.slice(answerFrom).filter((m) => m.type === 'assistant'));
+      if (!waitingChildren) return { report: lastReport(turn.slice(answerFrom).filter((m) => m.type === 'assistant')) };
+    } else if (!waitingChildren && !pending.length) {
+      // Early-exit: wechat_report already succeeded after all work finished; skip OpenCode's trailing empty LLM turn.
+      const early = readyReportBeforeIdle(turn.slice(answerFrom));
+      if (early) {
+        logger.info('Early exit after completed wechat_report', { sessionId, status: early.status });
+        return { report: early, earlyExit: true };
+      }
     }
 
     const childMessages = (
@@ -436,7 +479,7 @@ export async function openCodeQuery(options: QueryOptions): Promise<QueryResult>
   // Follow-ups whose steer failed, for the next turn.
   const held: string[] = [];
   /** text as the session's next turn, and the answer to it. */
-  const turn = async (text: string, turnFiles?: string[]): Promise<Report | undefined> => {
+  const turn = async (text: string, turnFiles?: string[]): Promise<WaitResult> => {
     const admission = await sendTurn(sessionId, text, turnFiles);
     admitted = true;
     return waitForTurn(sessionId, admission, options, held);
@@ -459,23 +502,35 @@ export async function openCodeQuery(options: QueryOptions): Promise<QueryResult>
     options.onSession?.(sessionId);
     if (signal?.aborted) throw new TurnInterrupted();
 
-    let report = await turn(prompt, files);
+    let waitResult = await turn(prompt, files);
+    let report = waitResult.report;
+    let needsInterrupt = Boolean(waitResult.earlyExit);
     for (;;) {
       // Synchronous from take() to close(), once the inbox has been read: nothing can come in between.
       const waiting = [...held.splice(0), ...(await takeInbox(sessionId)), ...(options.followUps?.take() ?? [])];
       if (waiting.length) {
+        if (needsInterrupt) {
+          await interruptSession(sessionId).catch(() => {});
+          needsInterrupt = false;
+        }
         logger.info('Another turn for input the last one did not take in', { sessionId, inputs: waiting.length });
-        report = await turn(waiting.join('\n\n'));
+        waitResult = await turn(waiting.join('\n\n'));
+        report = waitResult.report;
+        needsInterrupt = Boolean(waitResult.earlyExit);
         continue;
       }
       if (!options.followUps || options.followUps.close()) break;
     }
     if (!report && options.reportNudge) {
       logger.warn('Turn ended without a report; asking for it', { sessionId });
-      report = await turn(options.reportNudge);
+      waitResult = await turn(options.reportNudge);
+      report = waitResult.report;
+      needsInterrupt = Boolean(waitResult.earlyExit);
     }
     if (!report) throw new TurnFailed('OpenCode 执行结束，但模型没有给出最终回复');
-    logger.info('OpenCode query completed', { sessionId, status: report.status, replyLength: report.reply.length });
+    // Abort OpenCode's useless trailing empty turn asynchronously so delivery is never delayed.
+    if (needsInterrupt) void interruptSession(sessionId).catch(() => {});
+    logger.info('OpenCode query completed', { sessionId, status: report.status, replyLength: report.reply.length, earlyExit: needsInterrupt });
     return { report, sessionId, usage: usedSince(await sessionUsage(sessionId), before) };
   } catch (err) {
     if (err instanceof SessionGone && !admitted) {

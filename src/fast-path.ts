@@ -56,7 +56,8 @@ function mentionsRemoteHost(text: string): boolean {
 const SESSION_SIGNAL_RE = /(session|会话|opencode|open\s*code|antigravity|anti\s*gravity|\bagy\b)/i;
 
 /** Pure zero-LLM status/list requests (L0). */
-const PURE_LIST_RE = /^(?:看看|看下|看一下|列出|查下|查一下)?(?:本机|本地)?(?:最近的?|有哪些|所有)?(?:opencode|antigravity|agy)?\s*(?:session|会话)(?:列表|状态|清单)?[?？]?$/i;
+const PURE_LIST_RE =
+  /^(?:帮我)?(?:看看|看下|看一下|列出|查下|查一下|列下|列一下)?(?:我)?(?:本机|本地)?(?:的)?(?:最近|当前|现在|正在跑|在跑|所有|全部)?(?:的)?(?:有哪些|有什么|有几个)?(?:opencode|open\s*code|antigravity|anti\s*gravity|agy)?\s*(?:的)?(?:session|sessions|会话)(?:列表|状态|清单)?[?？]?$/i;
 
 /** Non-chat local/external tool signals that disqualify L1-chat (must go to L2 if not a session lookup). */
 const TOOL_OR_EXTERNAL_RE =
